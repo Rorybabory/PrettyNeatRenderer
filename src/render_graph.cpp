@@ -1,4 +1,6 @@
 #include "render_graph.h"
+#include "asset_loader.h"
+#include <cassert>
 #include <cstring>
 #include <spdlog/spdlog.h>
 
@@ -20,104 +22,269 @@ RGRenderPassID RGGetRenderPass(RGRenderGraph &renderGraph, const char *name)
     return RG_INVALID_RENDER_PASS;
 }
 
+void checkTexBarrier(const RGResourceState *texStates, RGTextureResource res, RGResourceUsage newUsage, RGCompiledBarrier *barriers, uint32_t &numBarriers)
+{
+    RGResourceState s = texStates[res.texture];
+    if ((newUsage != RG_USAGE_SHADER_READ || s.usage != newUsage) && numBarriers < RG_MAX_COMPILED_BARRIERS)
+        barriers[numBarriers++] = {0, res.texture, RG_RESOURCE_IMAGE, s.stage, res.stage, s.usage, newUsage};
+}
+
+static bool findBufferInList(const RGBufferResource *list, uint16_t count, BufferID id, RGResourceStage &outStage)
+{
+    for (uint16_t i = 0; i < count; ++i)
+    {
+        if (list[i].buffer == id)
+        {
+            outStage = list[i].stage;
+            return true;
+        }
+    }
+    return false;
+}
+
+void checkBufBarrier(const RGResourceState *bufStates, RGBufferResource res, RGResourceUsage newUsage, RGCompiledBarrier *barriers, uint32_t &numBarriers)
+{
+    RGResourceState s = bufStates[res.buffer];
+    if (s.usage != RG_USAGE_UNKNOWN && ((newUsage & RG_USAGE_SHADER_WRITE) || s.usage != newUsage) && numBarriers < RG_MAX_COMPILED_BARRIERS)
+        barriers[numBarriers++] = {res.buffer, 0, RG_RESOURCE_BUFFER, s.stage, res.stage, s.usage, newUsage};
+}
+
+void collectBarriers(const RGRenderPass *pass, const RGResourceState *texStates, const RGResourceState *bufStates, RGCompiledBarrier *barriers, uint32_t &numBarriers)
+{
+    numBarriers = 0;
+    RGResourceStage unusedStage;
+    for (uint32_t j = 0; j < pass->numColorAttachments; ++j)
+        checkTexBarrier(texStates, pass->pColorAttachments[j], RG_USAGE_COLOR_ATTACHMENT, barriers, numBarriers);
+    for (uint32_t j = 0; j < pass->numTextureReads; ++j)
+        checkTexBarrier(texStates, pass->pTextureReads[j], RG_USAGE_SHADER_READ, barriers, numBarriers);
+    for (uint32_t j = 0; j < pass->numReadBuffers; ++j)
+    {
+        if (!findBufferInList(pass->pWriteBuffers, pass->numWriteBuffers, pass->pReadBuffers[j].buffer, unusedStage))
+            checkBufBarrier(bufStates, pass->pReadBuffers[j], RG_USAGE_SHADER_READ, barriers, numBarriers);
+    }
+    for (uint32_t j = 0; j < pass->numWriteBuffers; ++j)
+    {
+        RGBufferResource res = pass->pWriteBuffers[j];
+        RGResourceStage readStage;
+        RGResourceUsage usage = RG_USAGE_SHADER_WRITE;
+        if (findBufferInList(pass->pReadBuffers, pass->numReadBuffers, res.buffer, readStage))
+        {
+            usage = (RGResourceUsage)(RG_USAGE_SHADER_READ | RG_USAGE_SHADER_WRITE);
+            res.stage = (RGResourceStage)(res.stage | readStage);
+        }
+        checkBufBarrier(bufStates, res, usage, barriers, numBarriers);
+    }
+    if (pass->depthStencilAttachment.texture != INVALID_TEXTURE)
+        checkTexBarrier(texStates, pass->depthStencilAttachment, RG_USAGE_DEPTH_STENCIL_ATTACHMENT, barriers, numBarriers);
+}
+
 void RGCompileRenderGraph(RGRenderGraph &renderGraph, RGCompiledRenderGraph &compiledRenderGraph)
 {
+    compiledRenderGraph.numSteps = 0;
     uint32_t remainingPasses = renderGraph.numRenderPasses;
 
-    RGResourceUsage resourceStates[RG_MAX_RENDER_PASSES];
+    RGResourceState texResourceStates[MAX_TEXTURES];
+    RGResourceState bufferResourceStates[MAX_BUFFERS];
     bool renderPassesRun[RG_MAX_RENDER_PASSES];
 
-    for (uint32_t i = 0; i < RG_MAX_DEPENDENCIES; i++)
-    {
-        resourceStates[i] = RG_USAGE_UNKNOWN;
+    for (uint32_t i = 0; i < RG_MAX_RENDER_PASSES; ++i)
         renderPassesRun[i] = false;
-    }
+    for (uint32_t i = 0; i < MAX_TEXTURES; ++i)
+        texResourceStates[i] = {.usage = RG_USAGE_UNKNOWN, .stage = RG_STAGE_UNKNOWN};
+    for (uint32_t i = 0; i < MAX_BUFFERS; ++i)
+        bufferResourceStates[i] = {.usage = RG_USAGE_UNKNOWN, .stage = RG_STAGE_UNKNOWN};
 
     while (remainingPasses)
     {
+        int32_t bestPass = -1;
+        uint32_t bestNumBarriers = UINT32_MAX;
+        RGCompiledBarrier bestBarriers[RG_MAX_COMPILED_BARRIERS];
+
         for (uint32_t i = 0; i < renderGraph.numRenderPasses; ++i)
         {
-            if (renderPassesRun[i] == true)
+            if (renderPassesRun[i])
                 continue;
 
-            bool needsBarrier = false;
-            bool ranDependencies = true;
-
             RGRenderPass *pass = &renderGraph.pRenderPasses[i];
-
-            for (uint32_t j = 0; j < pass->numColorAttachments; ++j)
-            {
-                if (resourceStates[pass->pColorAttachments[j]] != RG_USAGE_COLOR_ATTACHMENT)
-                {
-                    needsBarrier = true;
-                    break;
-                }
-            }
-            if (!needsBarrier)
-            {
-                for (uint32_t j = 0; j < pass->numShaderReads; ++j)
-                {
-                    if (resourceStates[pass->pShaderReads[j]] != RG_USAGE_SHADER_READ)
-                    {
-                        needsBarrier = true;
-                        break;
-                    }
-                }
-            }
-            if (!needsBarrier && pass->depthStencilAttachment != UINT16_MAX)
-            {
-                if (resourceStates[pass->depthStencilAttachment] != RG_USAGE_DEPTH_STENCIL_ATTACHMENT)
-                {
-                    needsBarrier = true;
-                    break;
-                }
-            }
+            bool ranDependencies = true;
             for (uint32_t j = 0; j < pass->numDependencies; ++j)
             {
                 if (!renderPassesRun[pass->pDependencies[j]])
                 {
                     ranDependencies = false;
+                    break;
                 }
             }
-            if (ranDependencies)
+            if (!ranDependencies)
+                continue;
+
+            RGCompiledBarrier barriers[RG_MAX_COMPILED_BARRIERS];
+            uint32_t numBarriers = 0;
+            collectBarriers(pass, texResourceStates, bufferResourceStates, barriers, numBarriers);
+
+            if (numBarriers < bestNumBarriers)
             {
-                // Render pass is good to go, add it to the compiled render graph
-                renderPassesRun[i] = true;
-
-                RGCompiledStep step = {};
-
-                step.renderPass = *pass;
-                step.numBarriers = 0;
-                compiledRenderGraph.steps[compiledRenderGraph.numSteps] = step;
-                compiledRenderGraph.numSteps++;
-                remainingPasses--;
-                break;
+                bestPass = (int32_t)i;
+                bestNumBarriers = numBarriers;
+                memcpy(bestBarriers, barriers, numBarriers * sizeof(RGCompiledBarrier));
+                if (bestNumBarriers == 0)
+                    break;
             }
         }
+
+        if (bestPass == -1)
+        {
+            spdlog::error("RGCompileRenderGraph: Dependency cycle or invalid dependency detected.");
+            break;
+        }
+
+        renderPassesRun[bestPass] = true;
+        RGRenderPass *chosen = &renderGraph.pRenderPasses[bestPass];
+
+        RGCompiledStep &step = compiledRenderGraph.steps[compiledRenderGraph.numSteps++];
+        step.renderPass = *chosen;
+        step.numBarriers = bestNumBarriers;
+        memcpy(step.pBarriers, bestBarriers, bestNumBarriers * sizeof(RGCompiledBarrier));
+
+        for (uint32_t j = 0; j < chosen->numColorAttachments; ++j)
+            texResourceStates[chosen->pColorAttachments[j].texture] = {RG_USAGE_COLOR_ATTACHMENT, chosen->pColorAttachments[j].stage};
+        for (uint32_t j = 0; j < chosen->numTextureReads; ++j)
+            texResourceStates[chosen->pTextureReads[j].texture] = {RG_USAGE_SHADER_READ, chosen->pTextureReads[j].stage};
+        for (uint32_t j = 0; j < chosen->numReadBuffers; ++j)
+            bufferResourceStates[chosen->pReadBuffers[j].buffer] = {RG_USAGE_SHADER_READ, chosen->pReadBuffers[j].stage};
+        for (uint32_t j = 0; j < chosen->numWriteBuffers; ++j)
+        {
+            BufferID buf = chosen->pWriteBuffers[j].buffer;
+            RGResourceStage stage = chosen->pWriteBuffers[j].stage;
+            RGResourceStage readStage;
+            if (findBufferInList(chosen->pReadBuffers, chosen->numReadBuffers, buf, readStage))
+                bufferResourceStates[buf] = {(RGResourceUsage)(RG_USAGE_SHADER_READ | RG_USAGE_SHADER_WRITE), (RGResourceStage)(stage | readStage)};
+            else
+                bufferResourceStates[buf] = {RG_USAGE_SHADER_WRITE, stage};
+        }
+        if (chosen->depthStencilAttachment.texture != INVALID_TEXTURE)
+            texResourceStates[chosen->depthStencilAttachment.texture] = {RG_USAGE_DEPTH_STENCIL_ATTACHMENT, chosen->depthStencilAttachment.stage};
+
+        remainingPasses--;
     }
 }
 
-void RGExecuteCompiledRenderGraph(RGCompiledRenderGraph * compiledRenderGraph, VkCommandBuffer cmd)
+static VkPipelineStageFlags2 toVkStage(RGResourceStage stage, RGResourceUsage usage)
+{
+    if (usage == RG_USAGE_UNKNOWN)
+        return VK_PIPELINE_STAGE_2_NONE;
+    if (usage == RG_USAGE_DEPTH_STENCIL_ATTACHMENT)
+        return VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+
+    VkPipelineStageFlags2 flags = VK_PIPELINE_STAGE_2_NONE;
+    if (stage & RG_STAGE_VERTEX_SHADER)          flags |= VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT;
+    if (stage & RG_STAGE_VERTEX_INPUT)           flags |= VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT;
+    if (stage & RG_STAGE_FRAGMENT_SHADER)        flags |= VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+    if (stage & RG_STAGE_COMPUTE_SHADER)         flags |= VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    if (stage & RG_STAGE_COLOR_ATTACHMENT_OUTPUT) flags |= VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+    if (stage & RG_STAGE_DRAW_INDIRECT)          flags |= VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
+    return flags;
+}
+
+static VkAccessFlags2 toVkAccess(RGResourceUsage usage, RGResourceStage stage)
+{
+    VkAccessFlags2 flags = VK_ACCESS_2_NONE;
+    if (usage & RG_USAGE_SHADER_READ)
+        flags |= (stage & RG_STAGE_DRAW_INDIRECT) ? VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT : VK_ACCESS_2_SHADER_READ_BIT;
+    if (usage & RG_USAGE_SHADER_WRITE)
+        flags |= VK_ACCESS_2_SHADER_WRITE_BIT;
+    if (usage & RG_USAGE_COLOR_ATTACHMENT)
+        flags |= VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+    if (usage & RG_USAGE_DEPTH_STENCIL_ATTACHMENT)
+        flags |= VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    return flags;
+}
+
+static VkImageLayout toVkLayout(RGResourceUsage usage)
+{
+    switch (usage)
+    {
+    case RG_USAGE_SHADER_READ:             return VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    case RG_USAGE_SHADER_WRITE:            return VK_IMAGE_LAYOUT_GENERAL;
+    case RG_USAGE_COLOR_ATTACHMENT:        return VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    case RG_USAGE_DEPTH_STENCIL_ATTACHMENT: return VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    default:                               return VK_IMAGE_LAYOUT_UNDEFINED;
+    }
+}
+
+void RGExecuteCompiledRenderGraph(RGCompiledRenderGraph *compiledRenderGraph, VkCommandBuffer cmd, uint32_t frameIndex)
 {
     for (uint32_t i = 0; i < compiledRenderGraph->numSteps; ++i)
     {
-        compiledRenderGraph->steps[i].renderPass.function(cmd, &compiledRenderGraph->steps[i].renderPass);
+        RGCompiledStep &step = compiledRenderGraph->steps[i];
+        if (step.numBarriers > 0)
+        {
+            VkBufferMemoryBarrier2 bufBarriers[RG_MAX_COMPILED_BARRIERS];
+            VkImageMemoryBarrier2 imgBarriers[RG_MAX_COMPILED_BARRIERS];
+            uint32_t numBufBarriers = 0;
+            uint32_t numImgBarriers = 0;
 
-        //Literally the worst most inefficient possible barrier that you can do, however this is just to test functionality. 
-        VkMemoryBarrier2 memoryBarrier{
-            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
-            .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-            .srcAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-            .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-            .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-        };
+            for (uint32_t j = 0; j < step.numBarriers; ++j)
+            {
+                RGCompiledBarrier &b = step.pBarriers[j];
+                VkPipelineStageFlags2 srcStage = toVkStage(b.previousStage, b.previousUsage);
+                VkPipelineStageFlags2 dstStage = toVkStage(b.newStage, b.newUsage);
+                VkAccessFlags2 srcAccess = toVkAccess(b.previousUsage, b.previousStage);
+                VkAccessFlags2 dstAccess = toVkAccess(b.newUsage, b.newStage);
 
-        VkDependencyInfo dependencyInfo{
-            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-            .memoryBarrierCount = 1,
-            .pMemoryBarriers = &memoryBarrier,
-        };
-        vkCmdPipelineBarrier2(cmd, &dependencyInfo);
+                if (b.resourceType == RG_RESOURCE_BUFFER)
+                {
+                    bufBarriers[numBufBarriers++] = {
+                        .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+                        .srcStageMask = srcStage,
+                        .srcAccessMask = srcAccess,
+                        .dstStageMask = dstStage,
+                        .dstAccessMask = dstAccess,
+                        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                        .buffer = GetBufferVK(b.buffer, frameIndex),
+                        .offset = 0,
+                        .size = VK_WHOLE_SIZE,
+                    };
+                }
+                else
+                {
+                    Texture *tex = GetTexture(b.texture);
+                    VkImageLayout oldLayout = (b.previousUsage == RG_USAGE_UNKNOWN) ? tex->imageLayout : toVkLayout(b.previousUsage);
+                    VkImageLayout newLayout = toVkLayout(b.newUsage);
+                    VkImageAspectFlags aspect = (tex->flags & TEXTURE_FLAG_DEPTH_STENCIL_ATTACHMENT || b.newUsage == RG_USAGE_DEPTH_STENCIL_ATTACHMENT || b.previousUsage == RG_USAGE_DEPTH_STENCIL_ATTACHMENT)
+                                                    ? VK_IMAGE_ASPECT_DEPTH_BIT
+                                                    : VK_IMAGE_ASPECT_COLOR_BIT;
+
+                    imgBarriers[numImgBarriers++] = {
+                        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                        .srcStageMask = srcStage,
+                        .srcAccessMask = srcAccess,
+                        .dstStageMask = dstStage,
+                        .dstAccessMask = dstAccess,
+                        .oldLayout = oldLayout,
+                        .newLayout = newLayout,
+                        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                        .image = tex->image,
+                        .subresourceRange = {.aspectMask = aspect, .levelCount = 1, .layerCount = tex->layerCount > 0 ? tex->layerCount : 1},
+                    };
+                    tex->imageLayout = newLayout;
+                }
+            }
+
+            VkDependencyInfo dependencyInfo{
+                .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                .bufferMemoryBarrierCount = numBufBarriers,
+                .pBufferMemoryBarriers = bufBarriers,
+                .imageMemoryBarrierCount = numImgBarriers,
+                .pImageMemoryBarriers = imgBarriers,
+            };
+            vkCmdPipelineBarrier2(cmd, &dependencyInfo);
+        }
+
+        if (step.renderPass.function)
+            step.renderPass.function(cmd, &step.renderPass);
     }
 }
 
@@ -126,7 +293,7 @@ void RGDebugCompiledRenderGraph(RGCompiledRenderGraph &compiledRenderGraph)
     spdlog::info("------------------------------ Begin Debugging Render Graph ------------------------------");
     for (uint32_t i = 0; i < compiledRenderGraph.numSteps; ++i)
     {
-        spdlog::info("Render Pass: {}", compiledRenderGraph.steps[i].renderPass.name);
+        spdlog::info("Render Pass: {} (barriers: {})", compiledRenderGraph.steps[i].renderPass.name, compiledRenderGraph.steps[i].numBarriers);
     }
     spdlog::info("------------------------------ End Debugging Render Graph --------------------------------");
 }
@@ -136,25 +303,74 @@ void RGTestRenderGraph()
     RGRenderGraph renderGraph;
     RGCompiledRenderGraph compiledRenderGraph;
 
-    RGRenderPass testPass1 = {};
-    testPass1.name = "Test Pass 1";
-    testPass1.numDependencies = 0;
+    const TextureID tex0 = 1, tex1 = 2, depth0 = 3;
+    const BufferID buf0 = 1, buf1 = 2;
 
-    RGRenderPassID id1 = RGAddRenderPass(renderGraph, testPass1);
+    RGRenderPass gbuffer = {};
+    gbuffer.name = "GBuffer";
+    gbuffer.numColorAttachments = 1;
+    gbuffer.pColorAttachments[0] = {tex0, RG_STAGE_COLOR_ATTACHMENT_OUTPUT};
+    gbuffer.depthStencilAttachment = {depth0, RG_STAGE_FRAGMENT_SHADER};
+    gbuffer.numWriteBuffers = 1;
+    gbuffer.pWriteBuffers[0] = {buf0, RG_STAGE_COMPUTE_SHADER};
+    RGRenderPassID idGBuffer = RGAddRenderPass(renderGraph, gbuffer);
 
-    RGRenderPass testPass2 = {};
-    testPass2.name = "Test Pass 2";
-    testPass2.numDependencies = 0;
-    RGRenderPassID id2 = RGAddRenderPass(renderGraph, testPass2);
+    RGRenderPass postA = {};
+    postA.name = "PostA";
+    postA.numDependencies = 1;
+    postA.pDependencies[0] = idGBuffer;
+    postA.numTextureReads = 1;
+    postA.pTextureReads[0] = {tex0, RG_STAGE_FRAGMENT_SHADER};
+    postA.numReadBuffers = 1;
+    postA.pReadBuffers[0] = {buf0, RG_STAGE_FRAGMENT_SHADER};
+    RGRenderPassID idPostA = RGAddRenderPass(renderGraph, postA);
 
-    RGRenderPass testPass3 = {};
-    testPass3.name = "Test Pass 3";
-    testPass3.numDependencies = 2;
-    testPass3.pDependencies[0] = id1;
-    testPass3.pDependencies[1] = id2;
-    RGAddRenderPass(renderGraph, testPass3);
+    RGRenderPass postB = {};
+    postB.name = "PostB";
+    postB.numDependencies = 1;
+    postB.pDependencies[0] = idGBuffer;
+    postB.numTextureReads = 1;
+    postB.pTextureReads[0] = {tex0, RG_STAGE_FRAGMENT_SHADER};
+    postB.numColorAttachments = 1;
+    postB.pColorAttachments[0] = {tex1, RG_STAGE_COLOR_ATTACHMENT_OUTPUT};
+    RGRenderPassID idPostB = RGAddRenderPass(renderGraph, postB);
+
+    RGRenderPass independent = {};
+    independent.name = "Independent";
+    independent.numReadBuffers = 1;
+    independent.pReadBuffers[0] = {buf1, RG_STAGE_VERTEX_SHADER};
+    RGAddRenderPass(renderGraph, independent);
+
+    RGRenderPass finalPass = {};
+    finalPass.name = "Final";
+    finalPass.numDependencies = 2;
+    finalPass.pDependencies[0] = idPostA;
+    finalPass.pDependencies[1] = idPostB;
+    finalPass.numWriteBuffers = 1;
+    finalPass.pWriteBuffers[0] = {buf0, RG_STAGE_COMPUTE_SHADER};
+    RGAddRenderPass(renderGraph, finalPass);
 
     RGCompileRenderGraph(renderGraph, compiledRenderGraph);
-
     RGDebugCompiledRenderGraph(compiledRenderGraph);
+
+    assert(compiledRenderGraph.numSteps == 5);
+    assert(strcmp(compiledRenderGraph.steps[0].renderPass.name, "Independent") == 0);
+    assert(compiledRenderGraph.steps[0].numBarriers == 0);
+
+    assert(strcmp(compiledRenderGraph.steps[1].renderPass.name, "GBuffer") == 0);
+    assert(compiledRenderGraph.steps[1].numBarriers == 2); // tex0 + depth0; buf0 first write needs no barrier
+
+    assert(strcmp(compiledRenderGraph.steps[2].renderPass.name, "PostA") == 0);
+    assert(compiledRenderGraph.steps[2].numBarriers == 2); // tex0 + buf0
+
+    assert(strcmp(compiledRenderGraph.steps[3].renderPass.name, "PostB") == 0);
+    assert(compiledRenderGraph.steps[3].numBarriers == 1); // tex1 only; tex0 already in SHADER_READ
+
+    assert(strcmp(compiledRenderGraph.steps[4].renderPass.name, "Final") == 0);
+    assert(compiledRenderGraph.steps[4].numBarriers == 1); // buf0 SHADER_READ -> SHADER_WRITE
+    assert(compiledRenderGraph.steps[4].pBarriers[0].resourceType == RG_RESOURCE_BUFFER);
+    assert(compiledRenderGraph.steps[4].pBarriers[0].previousUsage == RG_USAGE_SHADER_READ);
+    assert(compiledRenderGraph.steps[4].pBarriers[0].newUsage == RG_USAGE_SHADER_WRITE);
+
+    spdlog::info("RGTestRenderGraph: All assertions passed!");
 }

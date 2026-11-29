@@ -56,6 +56,11 @@ char *scratchShaderSrc = NULL;
 
 const char *textureDebugNames[UINT16_MAX];
 
+Texture *GetTexture(TextureID id)
+{
+    return &textureRegistry[id];
+}
+
 const char *GetTextureDebugName(TextureID id)
 {
     return textureDebugNames[id];
@@ -744,6 +749,10 @@ void * GetBufferMappedAddress(BufferID bufferID, uint32_t frameIndex)
 }
 VkBuffer GetBufferVK(BufferID bufferID, uint32_t frameIndex)
 {
+    if (!(bufferRegistry[bufferID].flags & BUFFER_FLAG_PER_FRAME))
+    {
+        frameIndex = 0;
+    }
     return bufferRegistry[bufferID].buffer[frameIndex];
 }
 void ClearBufferRegistry()

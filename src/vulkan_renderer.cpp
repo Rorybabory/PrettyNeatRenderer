@@ -405,6 +405,8 @@ void GfxCreateInstance()
     free(instanceExtension);
     volkLoadInstance(instance);
 }
+
+
 #ifdef USE_OPENXR
 XrBool32 GfxOpenXRMessageCallback(XrDebugUtilsMessageSeverityFlagsEXT messageSeverity, XrDebugUtilsMessageTypeFlagsEXT messageType, const XrDebugUtilsMessengerCallbackDataEXT *pCallbackData, void *pUserData)
 {
@@ -874,7 +876,7 @@ int GfxRenderXR()
             vkCmdPipelineBarrier2(cmd, &prevDep);
         }
 
-        GfxExecuteIndirectRenderGraph(cmd);
+        GfxExecuteIndirectRenderGraph(cmd, frameIndex);
 
         VkImageMemoryBarrier2 outputBarriers[] =
             {
@@ -1107,7 +1109,6 @@ void GfxRenderPassIncrementIndirect(VkCommandBuffer cmd, RGRenderPass *pRenderPa
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, GetPipeline(pipelineIncrementIndirectCS)->pipeline);
 
     VkDeviceAddress globalAddress = GetBufferDeviceAddress(globalDataBuffer, frameIndex);
-
     #ifdef USE_OPENXR
         globalAddress = GetBufferDeviceAddress(globalDataXRBuffer[xrViewID], frameIndex);
     #endif
@@ -1160,38 +1161,131 @@ void GfxCreateIndirectRenderGraph()
     RGRenderGraph renderGraph = {};
     indirectRenderGraph = {};
 
+
+    // ------------ Clear Pass (Clears the contents of the Indirect Buffer) -----------------------
     RGRenderPass clearPass = {};
     clearPass.name = "Clear Pass";
-    clearPass.numDependencies = 0;
     clearPass.function = GfxRenderPassClearIndirect;
+    clearPass.pReadBuffers[0] = {
+        .buffer = indirectDataBuffer,
+        .stage = RG_STAGE_COMPUTE_SHADER
+    };
+    clearPass.pWriteBuffers[0] = {
+        .buffer = indirectDataBuffer,
+        .stage = RG_STAGE_COMPUTE_SHADER
+    };
+    clearPass.numReadBuffers = 1;
+    clearPass.numWriteBuffers = 1;
+    clearPass.numDependencies = 0;
     RGRenderPassID clearPassID = RGAddRenderPass(renderGraph, clearPass);
 
+    // ------------ Increment Indirect (Increments the number of instances based on visibility) ---
+    #ifdef USE_OPENXR
+        BufferID globalBuffer = globalDataXRBuffer[xrViewID];
+    #else
+        BufferID globalBuffer = globalDataBuffer;
+    #endif
     RGRenderPass incrementIndirectPass = {};
     incrementIndirectPass.name = "Increment Indirect Pass";
+    incrementIndirectPass.pReadBuffers[0] = {
+        .buffer = globalBuffer,
+        .stage = RG_STAGE_COMPUTE_SHADER
+    };
+    incrementIndirectPass.pReadBuffers[1] = {
+        .buffer = indirectDataBuffer,
+        .stage = RG_STAGE_COMPUTE_SHADER
+    };
+    incrementIndirectPass.pReadBuffers[2] = {
+        .buffer = renderableDataBuffer,
+        .stage = RG_STAGE_COMPUTE_SHADER
+    };
+    incrementIndirectPass.pWriteBuffers[0] = {
+        .buffer = indirectDataBuffer,
+        .stage = RG_STAGE_COMPUTE_SHADER
+    };
+    incrementIndirectPass.pWriteBuffers[1] = {
+        .buffer = renderableDataBuffer,
+        .stage = RG_STAGE_COMPUTE_SHADER
+    };
+    incrementIndirectPass.numReadBuffers = 3;
+    incrementIndirectPass.numWriteBuffers = 2;
     incrementIndirectPass.numDependencies = 1;
     incrementIndirectPass.pDependencies[0] = clearPassID;
     incrementIndirectPass.function = GfxRenderPassIncrementIndirect;
     RGRenderPassID incrementIndirectID = RGAddRenderPass(renderGraph, incrementIndirectPass);
 
+    // ------------ Mesh Offsets (Sets the Offset of each mesh in the indirect data) -------------
     RGRenderPass meshOffsetsPass = {};
     meshOffsetsPass.name = "Mesh Offsets Pass";
+    meshOffsetsPass.pReadBuffers[0] = {
+        .buffer = indirectDataBuffer,
+        .stage = RG_STAGE_COMPUTE_SHADER
+    };
+    meshOffsetsPass.pWriteBuffers[0] = {
+        .buffer = indirectDataBuffer,
+        .stage = RG_STAGE_COMPUTE_SHADER
+    };
+    meshOffsetsPass.numReadBuffers = 1;
+    meshOffsetsPass.numWriteBuffers = 1;
     meshOffsetsPass.numDependencies = 1;
     meshOffsetsPass.pDependencies[0] = incrementIndirectID;
     meshOffsetsPass.function = GfxRenderPassMeshOffsets;
     RGRenderPassID meshOffsetsID = RGAddRenderPass(renderGraph, meshOffsetsPass);
 
+    // ------------ Renderable Indices (Sets the indirect indices for each renderable) -----------
     RGRenderPass renderableIndicesPass = {};
     renderableIndicesPass.name = "Renderable Indices Pass";
+    renderableIndicesPass.pReadBuffers[0] = {
+        .buffer = indirectDataBuffer,
+        .stage = RG_STAGE_COMPUTE_SHADER
+    };
+    renderableIndicesPass.pReadBuffers[1] = {
+        .buffer = renderableDataBuffer,
+        .stage = RG_STAGE_COMPUTE_SHADER
+    };
+    renderableIndicesPass.pWriteBuffers[0] = {
+        .buffer = indirectDataBuffer,
+        .stage = RG_STAGE_COMPUTE_SHADER
+    };
+    renderableIndicesPass.pWriteBuffers[1] = {
+        .buffer = renderableIndexBuffer,
+        .stage = RG_STAGE_COMPUTE_SHADER
+    };
+    renderableIndicesPass.numReadBuffers = 2;
+    renderableIndicesPass.numWriteBuffers = 2;
     renderableIndicesPass.numDependencies = 1;
     renderableIndicesPass.pDependencies[0] = meshOffsetsID;
     renderableIndicesPass.function = GfxRenderPassRenderableIndices;
-    RGAddRenderPass(renderGraph, renderableIndicesPass);
+    RGRenderPassID renderableIndicesID = RGAddRenderPass(renderGraph, renderableIndicesPass);
+
+    // ------------ Scene Read (Transitions indirect & renderable buffers for drawing) ----------
+    RGRenderPass sceneReadPass = {};
+    sceneReadPass.name = "Scene Read";
+    sceneReadPass.pReadBuffers[0] = {
+        .buffer = indirectDataBuffer,
+        .stage = RG_STAGE_DRAW_INDIRECT
+    };
+    sceneReadPass.pReadBuffers[1] = {
+        .buffer = renderableDataBuffer,
+        .stage = RG_STAGE_VERTEX_SHADER
+    };
+    sceneReadPass.pReadBuffers[2] = {
+        .buffer = renderableIndexBuffer,
+        .stage = RG_STAGE_VERTEX_SHADER
+    };
+    sceneReadPass.numReadBuffers = 3;
+    sceneReadPass.numDependencies = 1;
+    sceneReadPass.pDependencies[0] = renderableIndicesID;
+    sceneReadPass.function = nullptr;
+    RGAddRenderPass(renderGraph, sceneReadPass);
 
     RGCompileRenderGraph(renderGraph, indirectRenderGraph);
+
+    RGDebugCompiledRenderGraph(indirectRenderGraph);
 }
-void GfxExecuteIndirectRenderGraph(VkCommandBuffer cmd)
+void GfxExecuteIndirectRenderGraph(VkCommandBuffer cmd, uint32_t frameIndex)
 {
-    RGExecuteCompiledRenderGraph(&indirectRenderGraph, cmd);
+    RGExecuteCompiledRenderGraph(&indirectRenderGraph, cmd, frameIndex);
 }
 
 
@@ -2207,7 +2301,7 @@ int GfxRender()
             .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     VK_CHECK(vkBeginCommandBuffer(cmd, &beginInfo));
 
-    GfxExecuteIndirectRenderGraph(cmd);
+    GfxExecuteIndirectRenderGraph(cmd, frameIndex);
 
     VkImageMemoryBarrier2 outputBarriers[] =
         {

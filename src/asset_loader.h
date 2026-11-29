@@ -22,6 +22,7 @@ struct TextureLoadInfo
     uint32_t flags;
 };
 TextureID LoadTexture(TextureLoadInfo *loadInfo);
+Texture *GetTexture(TextureID id);
 void ClearTextureRegistry();
 
 struct RenderTargetCreateInfo
