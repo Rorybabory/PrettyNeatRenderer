@@ -1,0 +1,667 @@
+#include "demo_indirect.h"
+#include "vulkan_renderer.h"
+#include "resource.h"
+#include "asset_loader.h"
+#include <spdlog/spdlog.h>
+#include <imgui.h>
+#include <imgui_impl_vulkan.h>
+#include <string.h>
+
+static RGCompiledRenderGraph indirectRenderGraph;
+static Scene currentScene;
+
+static BufferID indirectDataBuffer;
+static BufferID globalDataBuffer;
+static BufferID renderableDataBuffer;
+static BufferID renderableIndexBuffer;
+static TextureID depthTargetTexture = INVALID_TEXTURE;
+
+#ifdef USE_OPENXR
+static BufferID globalDataXRBuffer[2];
+#endif
+
+struct MeshOffsetsPushConstants
+{
+    VkDeviceAddress indirectAddress;
+    uint32_t numMeshes;
+};
+
+struct IncrementIndirectPushConstants
+{
+    VkDeviceAddress globalDataAddress;
+    VkDeviceAddress indirectAddress;
+    VkDeviceAddress renderableDataAddress;
+    uint32_t numRenderables;
+};
+
+struct CalculateIndicesPushConstants
+{
+    VkDeviceAddress indirectAddress;
+    VkDeviceAddress renderableDataAddress;
+    VkDeviceAddress renderableIndexAddress;
+    uint32_t numRenderables;
+};
+
+struct MatGenericPushConstants
+{
+    VkDeviceAddress globalDataAddress;
+    VkDeviceAddress renderableDataAddress;
+    VkDeviceAddress renderableIndexAddress;
+};
+
+static PipelineID pipelineClearIndirectCS;
+static PipelineID pipelineIncrementIndirectCS;
+static PipelineID pipelineMeshOffsetsIndirectCS;
+static PipelineID pipelineIndicesIndirectCS;
+static PipelineID pipelineDefaultScene;
+
+
+void GfxRenderPassClearIndirect(VkCommandBuffer cmd, RGRenderPass *pRenderPass)
+{
+    VkDeviceAddress indirectDataAddress = GetBufferDeviceAddress(indirectDataBuffer, GfxGetFrameIndex());
+    vkCmdPushConstants(cmd, GetPipeline(pipelineClearIndirectCS)->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(VkDeviceAddress), &indirectDataAddress);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, GetPipeline(pipelineClearIndirectCS)->pipeline);
+    vkCmdDispatch(cmd, GetNumMeshes(), 1, 1);
+}
+void GfxRenderPassIncrementIndirect(VkCommandBuffer cmd, RGRenderPass *pRenderPass)
+{
+    uint32_t frameIndex = GfxGetFrameIndex();
+
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, GetPipeline(pipelineIncrementIndirectCS)->pipeline);
+
+    VkDeviceAddress globalAddress = GetBufferDeviceAddress(globalDataBuffer, frameIndex);
+    #ifdef USE_OPENXR
+        globalAddress = GetBufferDeviceAddress(globalDataXRBuffer[GfxGetXRViewID()], frameIndex);
+    #endif
+
+    IncrementIndirectPushConstants incrementIndirectPushConstants =
+    {
+        .globalDataAddress = globalAddress,
+        .indirectAddress = GetBufferDeviceAddress(indirectDataBuffer, frameIndex),
+        .renderableDataAddress = GetBufferDeviceAddress(renderableDataBuffer, frameIndex),
+        .numRenderables = currentScene.numRenderables
+    };
+    vkCmdPushConstants(cmd, GetPipeline(pipelineIncrementIndirectCS)->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(IncrementIndirectPushConstants), &incrementIndirectPushConstants);
+    vkCmdDispatch(cmd, (currentScene.numRenderables + 63) / 64, 1, 1);
+
+}
+void GfxRenderPassMeshOffsets(VkCommandBuffer cmd, RGRenderPass *pRenderPass)
+{
+    VkDeviceAddress indirectDataAddress = GetBufferDeviceAddress(indirectDataBuffer, GfxGetFrameIndex());
+    uint32_t numMeshes = GetNumMeshes();
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, GetPipeline(pipelineMeshOffsetsIndirectCS)->pipeline);
+    MeshOffsetsPushConstants meshOffsetsPushConstants = 
+    {
+        .indirectAddress = indirectDataAddress,
+        .numMeshes = numMeshes
+    };
+    vkCmdPushConstants(cmd, GetPipeline(pipelineMeshOffsetsIndirectCS)->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(MeshOffsetsPushConstants), &meshOffsetsPushConstants);
+    vkCmdDispatch(cmd, 1, 1, 1);
+
+}
+void GfxRenderPassRenderableIndices(VkCommandBuffer cmd, RGRenderPass *pRenderPass)
+{
+    uint32_t frameIndex = GfxGetFrameIndex();
+
+    VkDeviceAddress indirectDataAddress = GetBufferDeviceAddress(indirectDataBuffer, frameIndex);
+    VkDeviceAddress renderableDataAddress = GetBufferDeviceAddress(renderableDataBuffer, frameIndex);
+    VkDeviceAddress renderableIndexAddress = GetBufferDeviceAddress(renderableIndexBuffer, frameIndex);
+
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, GetPipeline(pipelineIndicesIndirectCS)->pipeline);
+    CalculateIndicesPushConstants calculateIndicesPushConstants =
+    {
+        .indirectAddress = indirectDataAddress,
+        .renderableDataAddress = renderableDataAddress,
+        .renderableIndexAddress = renderableIndexAddress,
+        .numRenderables = currentScene.numRenderables
+    };
+    vkCmdPushConstants(cmd, GetPipeline(pipelineIndicesIndirectCS)->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(CalculateIndicesPushConstants), &calculateIndicesPushConstants);
+    vkCmdDispatch(cmd, (currentScene.numRenderables + 63) / 64, 1, 1);
+}
+static void GfxRenderScene(VkCommandBuffer &cmd
+#ifdef USE_OPENXR
+    , uint32_t viewID = 0
+#endif
+);
+
+void GfxRenderPassRenderScene(VkCommandBuffer cmd, RGRenderPass *pRenderPass)
+{
+#ifdef USE_OPENXR
+    uint32_t xrViewID = GfxGetXRViewID();
+    VkImageView colorView = GfxGetXRCurrentColorImageView();
+    VkImageView depthView = GfxGetXRCurrentDepthImageView();
+    VkExtent2D renderExtent = GfxGetXRViewExtent(xrViewID);
+#else
+    VkImageView colorView = GfxGetCurrentSwapchainImageView();
+    VkImageView depthView = GetTextureViewVK(depthTargetTexture);
+    VkExtent2D renderExtent = GfxGetWindowExtent();
+#endif
+
+    VkRenderingAttachmentInfo colorAttachmentInfo =
+        {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = colorView,
+            .imageLayout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+            .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+            .clearValue = {.color = {0.0f, 0.5f, 1.0f, 1.0f}}};
+    VkRenderingAttachmentInfo depthAttachmentInfo =
+        {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = depthView,
+            .imageLayout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+            .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+            .clearValue = {.depthStencil = {1.0f, 0}}};
+
+    VkRenderingInfo renderingInfo =
+        {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+            .renderArea =
+                {
+                    .extent = renderExtent},
+            .layerCount = 1,
+            .colorAttachmentCount = 1,
+            .pColorAttachments = &colorAttachmentInfo,
+            .pDepthAttachment = &depthAttachmentInfo};
+    vkCmdBeginRendering(cmd, &renderingInfo);
+
+#ifdef USE_OPENXR
+    GfxRenderScene(cmd, xrViewID);
+#else
+    GfxRenderScene(cmd);
+    ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), cmd);
+#endif
+    vkCmdEndRendering(cmd);
+
+}
+
+void GfxCreateRenderGraph()
+{
+    RGRenderGraph renderGraph = {};
+    indirectRenderGraph = {};
+
+
+    // ------------ Clear Pass (Clears the contents of the Indirect Buffer) -----------------------
+    RGRenderPass clearPass = {};
+    clearPass.name = "Clear Pass";
+    clearPass.function = GfxRenderPassClearIndirect;
+    clearPass.pReadBuffers[0] = {
+        .buffer = indirectDataBuffer,
+        .stage = RG_STAGE_COMPUTE_SHADER
+    };
+    clearPass.pWriteBuffers[0] = {
+        .buffer = indirectDataBuffer,
+        .stage = RG_STAGE_COMPUTE_SHADER
+    };
+    clearPass.numReadBuffers = 1;
+    clearPass.numWriteBuffers = 1;
+    clearPass.numDependencies = 0;
+    RGRenderPassID clearPassID = RGAddRenderPass(renderGraph, clearPass);
+
+    // ------------ Increment Indirect (Increments the number of instances based on visibility) ---
+    #ifdef USE_OPENXR
+        BufferID globalBuffer = globalDataXRBuffer[GfxGetXRViewID()];
+    #else
+        BufferID globalBuffer = globalDataBuffer;
+    #endif
+    RGRenderPass incrementIndirectPass = {};
+    incrementIndirectPass.name = "Increment Indirect Pass";
+    incrementIndirectPass.pReadBuffers[0] = {
+        .buffer = globalBuffer,
+        .stage = RG_STAGE_COMPUTE_SHADER
+    };
+    incrementIndirectPass.pReadBuffers[1] = {
+        .buffer = indirectDataBuffer,
+        .stage = RG_STAGE_COMPUTE_SHADER
+    };
+    incrementIndirectPass.pReadBuffers[2] = {
+        .buffer = renderableDataBuffer,
+        .stage = RG_STAGE_COMPUTE_SHADER
+    };
+    incrementIndirectPass.pWriteBuffers[0] = {
+        .buffer = indirectDataBuffer,
+        .stage = RG_STAGE_COMPUTE_SHADER
+    };
+    incrementIndirectPass.pWriteBuffers[1] = {
+        .buffer = renderableDataBuffer,
+        .stage = RG_STAGE_COMPUTE_SHADER
+    };
+    incrementIndirectPass.numReadBuffers = 3;
+    incrementIndirectPass.numWriteBuffers = 2;
+    incrementIndirectPass.numDependencies = 1;
+    incrementIndirectPass.pDependencies[0] = clearPassID;
+    incrementIndirectPass.function = GfxRenderPassIncrementIndirect;
+    RGRenderPassID incrementIndirectID = RGAddRenderPass(renderGraph, incrementIndirectPass);
+
+    // ------------ Mesh Offsets (Sets the Offset of each mesh in the indirect data) -------------
+    RGRenderPass meshOffsetsPass = {};
+    meshOffsetsPass.name = "Mesh Offsets Pass";
+    meshOffsetsPass.pReadBuffers[0] = {
+        .buffer = indirectDataBuffer,
+        .stage = RG_STAGE_COMPUTE_SHADER
+    };
+    meshOffsetsPass.pWriteBuffers[0] = {
+        .buffer = indirectDataBuffer,
+        .stage = RG_STAGE_COMPUTE_SHADER
+    };
+    meshOffsetsPass.numReadBuffers = 1;
+    meshOffsetsPass.numWriteBuffers = 1;
+    meshOffsetsPass.numDependencies = 1;
+    meshOffsetsPass.pDependencies[0] = incrementIndirectID;
+    meshOffsetsPass.function = GfxRenderPassMeshOffsets;
+    RGRenderPassID meshOffsetsID = RGAddRenderPass(renderGraph, meshOffsetsPass);
+
+    // ------------ Renderable Indices (Sets the indirect indices for each renderable) -----------
+    RGRenderPass renderableIndicesPass = {};
+    renderableIndicesPass.name = "Renderable Indices Pass";
+    renderableIndicesPass.pReadBuffers[0] = {
+        .buffer = indirectDataBuffer,
+        .stage = RG_STAGE_COMPUTE_SHADER
+    };
+    renderableIndicesPass.pReadBuffers[1] = {
+        .buffer = renderableDataBuffer,
+        .stage = RG_STAGE_COMPUTE_SHADER
+    };
+    renderableIndicesPass.pWriteBuffers[0] = {
+        .buffer = indirectDataBuffer,
+        .stage = RG_STAGE_COMPUTE_SHADER
+    };
+    renderableIndicesPass.pWriteBuffers[1] = {
+        .buffer = renderableIndexBuffer,
+        .stage = RG_STAGE_COMPUTE_SHADER
+    };
+    renderableIndicesPass.numReadBuffers = 2;
+    renderableIndicesPass.numWriteBuffers = 2;
+    renderableIndicesPass.numDependencies = 1;
+    renderableIndicesPass.pDependencies[0] = meshOffsetsID;
+    renderableIndicesPass.function = GfxRenderPassRenderableIndices;
+    RGRenderPassID renderableIndicesID = RGAddRenderPass(renderGraph, renderableIndicesPass);
+
+    // ------------ Render Scene ----------------------------------------------------------------
+    RGRenderPass renderScenePass = {};
+    renderScenePass.name = "Scene Rendering";
+    renderScenePass.pReadBuffers[0] = {
+        .buffer = indirectDataBuffer,
+        .stage = RG_STAGE_DRAW_INDIRECT
+    };
+    renderScenePass.pReadBuffers[1] = {
+        .buffer = renderableDataBuffer,
+        .stage = RG_STAGE_VERTEX_SHADER
+    };
+    renderScenePass.pReadBuffers[2] = {
+        .buffer = renderableIndexBuffer,
+        .stage = RG_STAGE_VERTEX_SHADER
+    };
+    renderScenePass.depthStencilAttachment = {
+        .texture = depthTargetTexture,
+        .stage = RG_STAGE_DEPTH_STENCIL_ATTACHMENT
+    };
+    renderScenePass.pColorAttachments[0] = {
+        .texture = GfxGetSwapchainTexture(0),
+        .stage = RG_STAGE_COLOR_ATTACHMENT_OUTPUT
+    };
+    renderScenePass.numReadBuffers = 3;
+    renderScenePass.numColorAttachments = 1;
+    renderScenePass.function = GfxRenderPassRenderScene;
+    renderScenePass.numDependencies = 1;
+    renderScenePass.pDependencies[0] = renderableIndicesID;
+    RGAddRenderPass(renderGraph, renderScenePass);
+
+    RGCompileRenderGraph(renderGraph, indirectRenderGraph);
+
+    RGDebugCompiledRenderGraph(indirectRenderGraph);
+}
+static void GfxExecuteRenderGraph(VkCommandBuffer cmd, uint32_t frameIndex, const RGTextureOverride *overrides = nullptr, uint32_t numOverrides = 0)
+{
+    RGExecuteCompiledRenderGraph(&indirectRenderGraph, cmd, frameIndex, overrides, numOverrides);
+}
+
+void GfxCreateComputePipelines()
+{
+    spdlog::log(spdlog::level::info, "Began Creating Compute Pipelines");
+
+    PipelineLoadInfo pipelineInfo =
+    {
+        .shaderFile = "shaders/clearIndirectCS.spv",
+        .descSetLayouts = nullptr,
+        .numLayouts = 0,
+        .flags = PIPELINE_FLAG_COMPUTE,
+        .pushConstantSize = sizeof(VkDeviceAddress)
+    };
+    pipelineClearIndirectCS = LoadPipeline(&pipelineInfo);
+
+    pipelineInfo.shaderFile = "shaders/incrementIndirectCS.spv";
+    pipelineInfo.descSetLayouts = nullptr;
+    pipelineInfo.numLayouts = 0;
+    pipelineInfo.pushConstantSize = sizeof(IncrementIndirectPushConstants);
+    pipelineIncrementIndirectCS = LoadPipeline(&pipelineInfo);
+
+    pipelineInfo.shaderFile = "shaders/meshOffsetsIndirectCS.spv";
+    pipelineInfo.descSetLayouts = nullptr;
+    pipelineInfo.numLayouts = 0;
+    pipelineInfo.pushConstantSize = sizeof(MeshOffsetsPushConstants);
+    pipelineMeshOffsetsIndirectCS = LoadPipeline(&pipelineInfo);
+
+    pipelineInfo.shaderFile = "shaders/calculateIndicesIndirectCS.spv";
+    pipelineInfo.descSetLayouts = nullptr;
+    pipelineInfo.numLayouts = 0;
+    pipelineInfo.pushConstantSize = sizeof(CalculateIndicesPushConstants);
+    pipelineIndicesIndirectCS = LoadPipeline(&pipelineInfo);
+    spdlog::log(spdlog::level::info, "Created Compute Pipelines");
+}
+
+static void GfxSetViewportAndScissors(VkCommandBuffer &cmd, uint32_t width, uint32_t height)
+{
+    VkViewport viewport =
+        {
+            .width = (float)width,
+            .height = (float)height,
+            .minDepth = 0.0f,
+            .maxDepth = 1.0f};
+    VkRect2D scissor =
+        {
+            .offset = {0, 0},
+            .extent = {
+                width,
+                height}};
+    vkCmdSetViewport(cmd, 0, 1, &viewport);
+    vkCmdSetScissor(cmd, 0, 1, &scissor);
+}
+
+static void GfxRenderScene(VkCommandBuffer &cmd
+#ifdef USE_OPENXR
+    , uint32_t viewID
+#endif
+)
+{
+#ifdef USE_OPENXR
+    VkExtent2D extent = GfxGetXRViewExtent(viewID);
+#else
+    VkExtent2D extent = GfxGetWindowExtent();
+#endif
+    GfxSetViewportAndScissors(cmd, extent.width, extent.height);
+
+    uint32_t frameIndex = GfxGetFrameIndex();
+    Pipeline *pipeline = GetPipeline(pipelineDefaultScene);
+
+#ifdef DESCRIPTOR_HEAP_EXPERIMENTS
+    GfxBindDescriptorHeaps();
+#else
+    VkDescriptorSet descriptorSetTex = GfxGetDescriptorSetTextures();
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline->layout, 0, 1, &descriptorSetTex, 0, nullptr);
+
+    VkDeviceAddress globalDataAddress = GetBufferDeviceAddress(globalDataBuffer, frameIndex);
+
+    #ifdef USE_OPENXR
+        globalDataAddress = GetBufferDeviceAddress(globalDataXRBuffer[viewID], frameIndex);
+    #endif
+
+    MatGenericPushConstants matPushConstants =
+    {
+        .globalDataAddress = globalDataAddress,
+        .renderableDataAddress = GetBufferDeviceAddress(renderableDataBuffer, frameIndex),
+        .renderableIndexAddress = GetBufferDeviceAddress(renderableIndexBuffer, frameIndex)
+    };
+    vkCmdPushConstants(cmd, pipeline->layout, VK_SHADER_STAGE_ALL, 0, sizeof(MatGenericPushConstants), &matPushConstants);
+#endif
+
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline->pipeline);
+    VkDeviceSize vOffset{0};
+    VkBuffer vertBuffer = GetMeshVertexBuffer();
+    vkCmdBindVertexBuffers(cmd, 0, 1, &vertBuffer, &vOffset);
+    vkCmdBindIndexBuffer(cmd, GetMeshIndexBuffer(), 0, VK_INDEX_TYPE_UINT32);
+
+    vkCmdDrawIndexedIndirect(cmd, GetBufferVK(indirectDataBuffer, frameIndex), 0, (uint32_t)GetNumMeshes(), sizeof(Mesh));
+}
+
+static void DemoIndirect_CreateBuffers()
+{
+    BufferCreateInfo globalBufferInfo = {
+        .debugName = "Global Data Buffer",
+        .size = sizeof(GlobalData),
+        .flags = BUFFER_FLAG_PER_FRAME | BUFFER_FLAG_MAPPED
+    };
+    globalDataBuffer = CreateBuffer(&globalBufferInfo);
+
+#ifdef USE_OPENXR
+    for (uint32_t i = 0; i < 2; ++i)
+    {
+        globalDataXRBuffer[i] = CreateBuffer(&globalBufferInfo);
+    }
+#endif
+
+    BufferCreateInfo renderableBufferInfo = {
+        .debugName = "Renderable Data Buffer",
+        .size = sizeof(RenderableData) * MAX_RENDERABLES,
+        .flags = BUFFER_FLAG_PER_FRAME | BUFFER_FLAG_MAPPED
+    };
+    renderableDataBuffer = CreateBuffer(&renderableBufferInfo);
+
+    BufferCreateInfo indexBufferInfo = {
+        .debugName = "Renderable Index Buffer",
+        .size = sizeof(uint32_t) * MAX_RENDERABLES,
+        .flags = BUFFER_FLAG_PER_FRAME
+    };
+    renderableIndexBuffer = CreateBuffer(&indexBufferInfo);
+
+    BufferCreateInfo indirectBufferInfo = {
+        .debugName = "Indirect Buffer",
+        .size = sizeof(Mesh) * MAX_MESHES,
+        .flags = BUFFER_FLAG_INDIRECT_BUFFER | BUFFER_FLAG_PER_FRAME | BUFFER_FLAG_MAPPED
+    };
+    indirectDataBuffer = CreateBuffer(&indirectBufferInfo);
+}
+
+void DemoIndirect_SetGlobalData(const GlobalData *pGlobalData, uint32_t viewIndex)
+{
+    uint32_t frameIndex = GfxGetFrameIndex();
+#ifdef USE_OPENXR
+    memcpy(GetBufferMappedAddress(globalDataXRBuffer[viewIndex], frameIndex), pGlobalData, sizeof(GlobalData));
+#else
+    memcpy(GetBufferMappedAddress(globalDataBuffer, frameIndex), pGlobalData, sizeof(GlobalData));
+#endif
+}
+
+static void DemoIndirect_CreateScene(Scene *pScene)
+{
+    pScene->pRenderableData = (RenderableData *)malloc(sizeof(RenderableData) * MAX_RENDERABLES);
+    pScene->numRenderables = 0;
+}
+
+static void DemoIndirect_SceneAddRenderable(Scene &scene, RenderableCreateInfo *createInfo)
+{
+    if (scene.numRenderables >= MAX_RENDERABLES - 1)
+    {
+        return;
+    }
+    uint32_t index = scene.numRenderables;
+    RenderableData data = {};
+
+    for (uint32_t i = 0; i < 6; ++i)
+    {
+        data.textureIDs[i] = createInfo->textureIDs[i];
+    }
+
+    glm::mat4 transposed = glm::transpose(createInfo->transform);
+
+    data.transformRow0 = transposed[0];
+    data.transformRow1 = transposed[1];
+    data.transformRow2 = transposed[2];
+
+    data.mesh = createInfo->meshID;
+    memcpy(&scene.pRenderableData[index], &data, sizeof(RenderableData));
+    scene.numRenderables++;
+}
+
+static void DemoIndirect_SetRenderableData(Scene *pScene)
+{
+    for (uint32_t i = 0; i < FRAMES_IN_FLIGHT; ++i)
+    {
+        memcpy(GetBufferMappedAddress(renderableDataBuffer, i), pScene->pRenderableData, sizeof(RenderableData) * pScene->numRenderables);
+    }
+}
+
+void DemoIndirect_MonkeyCubeScene()
+{
+    DemoIndirect_CreateScene(&currentScene);
+    MeshLoadInfo meshLoadInfo = {};
+    TextureLoadInfo texLoadInfo =
+        {
+            .filename = "textures/bricks.ktx2"
+        };
+
+    TextureID tex1 = LoadTexture(&texLoadInfo);
+    texLoadInfo.filename = "textures/bricks2.ktx2";
+    TextureID tex2 = LoadTexture(&texLoadInfo);
+    texLoadInfo.filename = "textures/bricks3.ktx2";
+    TextureID tex3 = LoadTexture(&texLoadInfo);
+
+    meshLoadInfo.filename = "meshes/monkey_lod_1.obj";
+    MeshID monkeyMeshLod1 = LoadMesh(&meshLoadInfo);
+    meshLoadInfo.filename = "meshes/monkey_lod_2.obj";
+    MeshID monkeyMeshLod2 = LoadMesh(&meshLoadInfo);
+    meshLoadInfo.filename = "meshes/monkey_lod_3.obj";
+    MeshID monkeyMeshLod3 = LoadMesh(&meshLoadInfo);
+    meshLoadInfo.filename = "meshes/monkey_lod_4.obj";
+    MeshID monkeyMeshLod4 = LoadMesh(&meshLoadInfo);
+    MeshID monkeyLods[] = {monkeyMeshLod1, monkeyMeshLod2, monkeyMeshLod3, monkeyMeshLod4};
+
+    meshLoadInfo.filename = "meshes/monkey.obj";
+    meshLoadInfo.numLods = 4;
+    meshLoadInfo.pLods = monkeyLods;
+    MeshID monkeyMesh = LoadMesh(&meshLoadInfo);
+    meshLoadInfo.numLods = 0;
+
+    meshLoadInfo.filename = "meshes/cube.obj";
+    MeshID cubeMesh = LoadMesh(&meshLoadInfo);
+
+    meshLoadInfo.filename = "meshes/sphere_lod_1.obj";
+    MeshID sphereMeshLod1 = LoadMesh(&meshLoadInfo);
+    meshLoadInfo.filename = "meshes/sphere_lod_2.obj";
+    MeshID sphereMeshLod2 = LoadMesh(&meshLoadInfo);
+    meshLoadInfo.filename = "meshes/sphere_lod_3.obj";
+    MeshID sphereMeshLod3 = LoadMesh(&meshLoadInfo);
+    meshLoadInfo.filename = "meshes/sphere_lod_4.obj";
+    MeshID sphereMeshLod4 = LoadMesh(&meshLoadInfo);
+
+    MeshID sphereLods[] = {sphereMeshLod1, sphereMeshLod2, sphereMeshLod3, sphereMeshLod4};
+    meshLoadInfo.filename = "meshes/sphere.obj";
+    meshLoadInfo.numLods = 4;
+    meshLoadInfo.pLods = sphereLods;
+    MeshID sphereMesh = LoadMesh(&meshLoadInfo);
+
+    const int monkeysPerAxis = 96;
+    const float size = 0.1f;
+    for (uint32_t i = 0; i < monkeysPerAxis; ++i)
+    {
+        for (uint32_t j = 0; j < monkeysPerAxis; ++j)
+        {
+            for (uint32_t k = 0; k < monkeysPerAxis; ++k)
+            {
+                float divisor = (float)monkeysPerAxis / 32.0f;
+                MeshID mesh = cubeMesh;
+                uint16_t texture = 0;
+                uint32_t checkerboard = (i + j + k) % 3;
+                if (checkerboard == 0)
+                {
+                    mesh = sphereMesh;
+                    texture = tex1;
+                }
+                else if (checkerboard == 1)
+                {
+                    mesh = cubeMesh;
+                    texture = tex2;
+                }
+                else if (checkerboard == 2)
+                {
+                    mesh = monkeyMesh;
+                    texture = tex3;
+                }
+                // Adds a pretty cool monkey to the scene
+                RenderableCreateInfo renderableMonkeyInfo =
+                    {
+                        .textureIDs = {
+                            texture,
+                        },
+                        .transform = GfxGenerateModelMatrix(glm::vec3(-2.0f + ((float)i / divisor), -2.0f + ((float)j / divisor), -2.0f + ((float)k / divisor)), glm::vec3(size, size, size), glm::vec3(0.0f, 0.0f, 0.0f)),
+                        .tint = glm::vec4(1.0f, 1.0f, 1.0f, 1.0f),
+                        .meshID = mesh,
+                };
+                DemoIndirect_SceneAddRenderable(currentScene, &renderableMonkeyInfo);
+            }
+        }
+    }
+
+    DemoIndirect_SetRenderableData(&currentScene);
+}
+
+static void DemoIndirect_CreateDefaultPipeline()
+{
+    VkDescriptorSetLayout layouts[] =
+        {
+            GfxGetDescriptorSetLayoutTextures(),
+        };
+
+    PipelineLoadInfo pipelineInfo =
+        {
+            .shaderFile = "shaders/matGeneric.spv",
+            .descSetLayouts = layouts,
+            .numLayouts = 1,
+            .flags = PIPELINE_FLAG_GRAPHICS,
+            .pushConstantSize = sizeof(MatGenericPushConstants)
+        };
+    pipelineDefaultScene = LoadPipeline(&pipelineInfo);
+}
+
+static void DemoIndirect_CreateDepthTarget(uint32_t width, uint32_t height)
+{
+    RenderTargetCreateInfo depthRenderTargetInfo =
+    {
+        .name = "Depth Render Target",
+        .width = width,
+        .height = height,
+        .format = (uint32_t)GfxGetDepthFormat(),
+        .isDepth = true
+    };
+    if (depthTargetTexture == INVALID_TEXTURE)
+    {
+        depthTargetTexture = CreateRenderTarget(&depthRenderTargetInfo);
+    }
+    else
+    {
+        RecreateRenderTarget(depthTargetTexture, &depthRenderTargetInfo);
+    }
+}
+
+void DemoIndirect_OnResize(uint32_t width, uint32_t height)
+{
+    DemoIndirect_CreateDepthTarget(width, height);
+}
+
+void DemoIndirect_Init()
+{
+    VkExtent2D extent = GfxGetWindowExtent();
+    DemoIndirect_CreateDepthTarget(extent.width, extent.height);
+    DemoIndirect_CreateBuffers();
+    GfxCreateComputePipelines();
+    DemoIndirect_CreateDefaultPipeline();
+    GfxCreateRenderGraph();
+    DemoIndirect_MonkeyCubeScene();
+}
+
+void DemoIndirect_Render(VkCommandBuffer cmd)
+{
+    uint32_t frameIndex = GfxGetFrameIndex();
+#ifdef USE_OPENXR
+    if (GfxGetXRViewID() == 0)
+    {
+        memcpy(GetBufferMappedAddress(indirectDataBuffer, frameIndex), GetMeshRegistry(), GetNumMeshes() * sizeof(Mesh));
+    }
+    GfxExecuteRenderGraph(cmd, frameIndex);
+#else
+    memcpy(GetBufferMappedAddress(indirectDataBuffer, frameIndex), GetMeshRegistry(), GetNumMeshes() * sizeof(Mesh));
+    RGTextureOverride swapchainOverride = {GfxGetSwapchainTexture(0), GfxGetCurrentSwapchainTexture()};
+    GfxExecuteRenderGraph(cmd, frameIndex, &swapchainOverride, 1);
+#endif
+}

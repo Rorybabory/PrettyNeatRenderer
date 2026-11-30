@@ -20,7 +20,6 @@ struct GfxInstance;
 
 void GfxInit();
 
-void GfxSceneAddRenderable(Scene &scene, RenderableCreateInfo *createInfo);
 glm::mat4 GfxGenerateModelMatrix(glm::vec3 position, glm::vec3 scale, glm::vec3 rotationEular);
 
 int GfxUpdate();
@@ -35,10 +34,6 @@ void GfxWaitForFrame();
 void GfxCreateDescriptorHeap();
 #endif
 void GfxCreateBindlessDesc();
-void GfxCreateBindlessRenderableBuffer();
-void GfxCreateRenderableIndexBuffer();
-void GfxCreateIndirectBuffer();
-void GfxCreateComputePipelines();
 void GfxCreateImGui();
 void GfxImguiNewFrame();
 
@@ -51,30 +46,14 @@ void GfxGetViewConfigurationViews();
 void GfxCreateXRSwapchain();
 int GfxRenderXR();
 void GfxSetCameraDataXR(XrView * view, uint32_t index, bool updateFrustum);
+uint32_t GfxGetXRViewID();
+VkExtent2D GfxGetXRViewExtent(uint32_t viewID);
+VkImageView GfxGetXRCurrentColorImageView();
+VkImageView GfxGetXRCurrentDepthImageView();
 #endif
 void GfxUpdateTextures(Texture *textures, uint32_t count, uint32_t offset);
 
-void GfxCreateScene(Scene *pScene);
-void GfxUpdateScene(Scene *pScene);
-
 void GfxSetCameraData(glm::mat4 & cameraView, glm::vec3 cameraPos, float fov, float nearPlane, float farPlane, bool updateFrustum);
-
-void GfxSetRenderableData(Scene *pScene);
-
-void GfxCreateIndirectRenderGraph();
-void GfxExecuteIndirectRenderGraph(VkCommandBuffer cmd);
-void GfxRenderPassClearIndirect(VkCommandBuffer cmd, RGRenderPass *pRenderPass);
-void GfxRenderPassIncrementIndirect(VkCommandBuffer cmd, RGRenderPass *pRenderPass);
-void GfxRenderPassMeshOffsets(VkCommandBuffer cmd, RGRenderPass *pRenderPass);
-void GfxRenderPassRenderableIndices(VkCommandBuffer cmd, RGRenderPass *pRenderPass);
-void GfxRenderPassRenderScene(VkCommandBuffer cmd, RGRenderPass *pRenderPass);
-
-void GfxRenderScene(VkCommandBuffer &cmd
-#ifdef USE_OPENXR
-    , uint32_t viewID = 0
-#endif
-);
-void GfxSetPipeline(Pipeline *_pipeline);
 
 VkCommandBuffer GfxCreateOneTimeCmdBuffer();
 
@@ -83,6 +62,13 @@ float GfxGetAspectRatio();
 void GfxGetBindingMappings(VkDescriptorSetAndBindingMappingEXT **bindingMappings, uint32_t *bindingCount);
 VkFormat GfxGetDepthFormat();
 VkDescriptorSetLayout GfxGetDescriptorSetLayoutTextures();
+VkDescriptorSet GfxGetDescriptorSetTextures();
+
+uint32_t GfxGetFrameIndex();
+VkImageView GfxGetCurrentSwapchainImageView();
+TextureID GfxGetCurrentSwapchainTexture();
+TextureID GfxGetSwapchainTexture(uint32_t index);
+VkExtent2D GfxGetWindowExtent();
 
 VkCommandPool GfxGetCommandPool();
 

@@ -14,6 +14,7 @@ struct MeshLoadInfo
 };
 MeshID LoadMesh(MeshLoadInfo *loadInfo);
 Mesh *GetMesh(MeshID id);
+const Mesh *GetMeshRegistry();
 uint32_t GetNumMeshes();
 
 struct TextureLoadInfo

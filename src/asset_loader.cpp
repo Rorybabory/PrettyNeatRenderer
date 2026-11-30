@@ -84,6 +84,11 @@ VkBuffer GetMeshIndexBuffer()
     return GetBufferVK(indexBuffer);
 }
 
+const Mesh *GetMeshRegistry()
+{
+    return meshRegistry;
+}
+
 uint32_t GetNumMeshes()
 {
     return meshRegistryCount;

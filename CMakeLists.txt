@@ -87,6 +87,7 @@ add_executable(Renderer
     src/vma_impl.cpp 
     src/asset_loader.cpp
     src/render_graph.cpp
+    src/demo_indirect.cpp
     src/vkutils.c 
     src/volk.c 
     src/spirv_reflect.c

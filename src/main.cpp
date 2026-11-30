@@ -2,6 +2,7 @@
 #include "vulkan_renderer.h"
 #include "asset_loader.h"
 #include "render_graph.h"
+#include "demo_indirect.h"
 #define GLM_ENABLE_EXPERIMENTAL
 #include "glm/ext/matrix_clip_space.hpp"
 #include "glm/ext/matrix_transform.hpp"
@@ -9,20 +10,6 @@
 
 #include <GLFW/glfw3.h>
 #include <imgui.h>
-
-MeshID mMonkeyMesh;
-MeshID mCubeMesh;
-MeshID mSphereMesh;
-TextureID mTestTexture;
-TextureID mTestTexture2;
-TextureID mTestTexture3;
-
-TextureID mGBufferColor;
-TextureID mGBufferDepth;
-
-PipelineID mPipelineID;
-
-Scene scene;
 
 struct FlyCamera
 {
@@ -66,139 +53,11 @@ void MouseCallback(GLFWwindow *window, double xpos, double ypos)
     mLastMouse = mousePos;
 }
 
-void GenerateScene()
-{
-    const int monkeysPerAxis = 16;
-    const float size = 0.5f;
-    for (uint32_t i = 0; i < monkeysPerAxis; ++i)
-    {
-        for (uint32_t j = 0; j < monkeysPerAxis; ++j)
-        {
-            for (uint32_t k = 0; k < monkeysPerAxis; ++k)
-            {
-                float divisor = (float)monkeysPerAxis / 32.0f;
-                MeshID mesh = mCubeMesh;
-                uint16_t texture = 0;
-                uint32_t checkerboard = (i + j + k) % 3;
-                if (checkerboard == 0)
-                {
-                    mesh = mSphereMesh;
-                    texture = mTestTexture;
-                }
-                else if (checkerboard == 1)
-                {
-                    mesh = mCubeMesh;
-                    texture = mTestTexture2;
-                }
-                else if (checkerboard == 2)
-                {
-                    mesh = mMonkeyMesh;
-                    texture = mTestTexture3;
-                }
-                // Adds a pretty cool monkey to the scene
-                RenderableCreateInfo renderableMonkeyInfo =
-                    {
-                        .textureIDs = {
-                            texture,
-                        },
-                        .transform = GfxGenerateModelMatrix(glm::vec3(-2.0f + ((float)i / divisor), -2.0f + ((float)j / divisor), -2.0f + ((float)k / divisor)), glm::vec3(size, size, size), glm::vec3(0.0f, 0.0f, 0.0f)),
-                        .tint = glm::vec4(1.0f, 1.0f, 1.0f, 1.0f),
-                        .pipelineID = mPipelineID,
-                        .meshID = mesh,
-                };
-                GfxSceneAddRenderable(scene, &renderableMonkeyInfo);
-            }
-        }
-    }
-}
-
 int main()
 {
     RGTestRenderGraph();
-    GfxCreateScene(&scene);
     GfxInit();
 
-    MeshLoadInfo meshLoadInfo = {};
-    TextureLoadInfo texLoadInfo =
-        {
-            .filename = "textures/bricks.ktx2"
-        };
-    
-    mTestTexture = LoadTexture(&texLoadInfo);
-    texLoadInfo.filename = "textures/bricks2.ktx2";
-    mTestTexture2 = LoadTexture(&texLoadInfo);
-    texLoadInfo.filename = "textures/bricks3.ktx2";
-    mTestTexture3 = LoadTexture(&texLoadInfo);
-
-    RenderTargetCreateInfo rtCreateInfo =
-        {
-            .name = "GBuffer Color",
-            .width = 1280,
-            .height = 720,
-            .format = VK_FORMAT_R8G8B8A8_SRGB,
-            .isDepth = false
-        };
-    mGBufferColor = CreateRenderTarget(&rtCreateInfo);
-    rtCreateInfo.name = "GBuffer Depth";
-    rtCreateInfo.isDepth = true;
-    rtCreateInfo.format = VK_FORMAT_D32_SFLOAT;
-    mGBufferDepth = CreateRenderTarget(&rtCreateInfo);
-
-    meshLoadInfo.filename = "meshes/monkey_lod_1.obj";
-    MeshID mMonkeyMeshLod1 = LoadMesh(&meshLoadInfo);
-    meshLoadInfo.filename = "meshes/monkey_lod_2.obj";
-    MeshID mMonkeyMeshLod2 = LoadMesh(&meshLoadInfo);
-    meshLoadInfo.filename = "meshes/monkey_lod_3.obj";
-    MeshID mMonkeyMeshLod3 = LoadMesh(&meshLoadInfo);
-    meshLoadInfo.filename = "meshes/monkey_lod_4.obj";
-    MeshID mMonkeyMeshLod4 = LoadMesh(&meshLoadInfo);
-    MeshID mMonkeyLods[] = {mMonkeyMeshLod1, mMonkeyMeshLod2, mMonkeyMeshLod3, mMonkeyMeshLod4};
-
-    meshLoadInfo.filename = "meshes/monkey.obj";
-    meshLoadInfo.numLods = 4;
-    meshLoadInfo.pLods = mMonkeyLods;
-    mMonkeyMesh = LoadMesh(&meshLoadInfo);
-    meshLoadInfo.numLods = 0;
-
-    meshLoadInfo.filename = "meshes/cube.obj";
-    mCubeMesh = LoadMesh(&meshLoadInfo);
-
-    meshLoadInfo.filename = "meshes/sphere_lod_1.obj";
-    MeshID mSphereMeshLod1 = LoadMesh(&meshLoadInfo);
-    meshLoadInfo.filename = "meshes/sphere_lod_2.obj";
-    MeshID mSphereMeshLod2 = LoadMesh(&meshLoadInfo);
-    meshLoadInfo.filename = "meshes/sphere_lod_3.obj";
-    MeshID mSphereMeshLod3 = LoadMesh(&meshLoadInfo);
-    meshLoadInfo.filename = "meshes/sphere_lod_4.obj";
-    MeshID mSphereMeshLod4 = LoadMesh(&meshLoadInfo);
-
-    MeshID mSphereLods[] = {mSphereMeshLod1, mSphereMeshLod2, mSphereMeshLod3, mSphereMeshLod4};
-    meshLoadInfo.filename = "meshes/sphere.obj";
-    meshLoadInfo.numLods = 4;
-    meshLoadInfo.pLods = mSphereLods;
-    mSphereMesh = LoadMesh(&meshLoadInfo);
-
-
-    VkDescriptorSetLayout layouts[] =
-        {
-            GfxGetDescriptorSetLayoutTextures(),
-    };
-
-    PipelineLoadInfo pipelineInfo =
-        {
-            .shaderFile = "shaders/matGeneric.spv",
-            .descSetLayouts = layouts,
-            .numLayouts = 1,
-            .flags = PIPELINE_FLAG_GRAPHICS,
-            .pushConstantSize = sizeof(VkDeviceAddress) * 3
-        };
-    mPipelineID = LoadPipeline(&pipelineInfo);
-    GfxSetPipeline(GetPipeline(mPipelineID));
-
-    GenerateScene();
-
-    GfxUpdateScene(&scene);
-    GfxSetRenderableData(&scene);
 
     mCamera = {
         .pos = glm::vec3(0.0f, 0.0f, 0.0f),
