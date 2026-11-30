@@ -23,6 +23,8 @@ struct TextureLoadInfo
 };
 TextureID LoadTexture(TextureLoadInfo *loadInfo);
 Texture *GetTexture(TextureID id);
+VkImageView GetTextureViewVK(TextureID id);
+TextureID RegisterExternalTexture(VkImage image, VkImageView view, VkFormat format, bool isColorAttachment, bool isDepthAttachment, const char * name);
 void ClearTextureRegistry();
 
 struct RenderTargetCreateInfo
@@ -34,7 +36,7 @@ struct RenderTargetCreateInfo
     bool isDepth;
 };
 TextureID CreateRenderTarget(RenderTargetCreateInfo *createInfo);
-
+void RecreateRenderTarget(TextureID texture, RenderTargetCreateInfo *createInfo);
 
 
 struct BufferCreateInfo

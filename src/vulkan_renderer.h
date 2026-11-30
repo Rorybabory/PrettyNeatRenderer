@@ -67,6 +67,7 @@ void GfxRenderPassClearIndirect(VkCommandBuffer cmd, RGRenderPass *pRenderPass);
 void GfxRenderPassIncrementIndirect(VkCommandBuffer cmd, RGRenderPass *pRenderPass);
 void GfxRenderPassMeshOffsets(VkCommandBuffer cmd, RGRenderPass *pRenderPass);
 void GfxRenderPassRenderableIndices(VkCommandBuffer cmd, RGRenderPass *pRenderPass);
+void GfxRenderPassRenderScene(VkCommandBuffer cmd, RGRenderPass *pRenderPass);
 
 void GfxRenderScene(VkCommandBuffer &cmd
 #ifdef USE_OPENXR

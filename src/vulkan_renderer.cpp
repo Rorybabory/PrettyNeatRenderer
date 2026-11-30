@@ -85,10 +85,10 @@ VkDebugUtilsMessengerEXT debugMessenger;
 
 VkImage *swapchainImages = NULL;
 VkImageView *swapchainImageViews = NULL;
+TextureID *swapchainTextures = NULL;
 uint32_t swapchainImageCount = 0;
-VkImage depthImage;
-VkImageView depthImageView;
-VmaAllocation depthImageAllocation;
+
+TextureID depthTargetTexture = INVALID_TEXTURE;
 
 VkCommandPool commandPool;
 VkCommandBuffer commandBuffers[FRAMES_IN_FLIGHT];
@@ -1155,6 +1155,49 @@ void GfxRenderPassRenderableIndices(VkCommandBuffer cmd, RGRenderPass *pRenderPa
     vkCmdPushConstants(cmd, GetPipeline(pipelineIndicesIndirectCS)->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(CalculateIndicesPushConstants), &calculateIndicesPushConstants);
     vkCmdDispatch(cmd, (pCurrentScene->numRenderables + 63) / 64, 1, 1);
 }
+void GfxRenderPassRenderScene(VkCommandBuffer cmd, RGRenderPass *pRenderPass)
+{
+    VkRenderingAttachmentInfo colorAttachmentInfo =
+        {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = swapchainImageViews[imageIndex],
+            .imageLayout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+            .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+            .clearValue = {.color = {0.0f, 0.5f, 1.0f, 1.0f}}};
+    VkRenderingAttachmentInfo depthAttachmentInfo =
+        {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = GetTextureViewVK(depthTargetTexture),
+            .imageLayout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+            .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+            .clearValue = {.depthStencil = {1.0f, 0}}};
+
+    VkExtent2D extent =
+        {
+            .width = windowWidth,
+            .height = windowHeight};
+    VkRenderingInfo renderingInfo =
+        {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+            .renderArea =
+                {
+                    .extent = {
+                        .width = windowWidth,
+                        .height = windowHeight}},
+            .layerCount = 1,
+            .colorAttachmentCount = 1,
+            .pColorAttachments = &colorAttachmentInfo,
+            .pDepthAttachment = &depthAttachmentInfo};
+    vkCmdBeginRendering(cmd, &renderingInfo);
+
+    GfxRenderScene(cmd);
+
+    ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), cmd);
+    vkCmdEndRendering(cmd);
+
+}
 
 void GfxCreateIndirectRenderGraph()
 {
@@ -1258,34 +1301,43 @@ void GfxCreateIndirectRenderGraph()
     renderableIndicesPass.function = GfxRenderPassRenderableIndices;
     RGRenderPassID renderableIndicesID = RGAddRenderPass(renderGraph, renderableIndicesPass);
 
-    // ------------ Scene Read (Transitions indirect & renderable buffers for drawing) ----------
-    RGRenderPass sceneReadPass = {};
-    sceneReadPass.name = "Scene Read";
-    sceneReadPass.pReadBuffers[0] = {
+    // ------------ Render Scene ----------------------------------------------------------------
+    RGRenderPass renderScenePass = {};
+    renderScenePass.name = "Scene Rendering";
+    renderScenePass.pReadBuffers[0] = {
         .buffer = indirectDataBuffer,
         .stage = RG_STAGE_DRAW_INDIRECT
     };
-    sceneReadPass.pReadBuffers[1] = {
+    renderScenePass.pReadBuffers[1] = {
         .buffer = renderableDataBuffer,
         .stage = RG_STAGE_VERTEX_SHADER
     };
-    sceneReadPass.pReadBuffers[2] = {
+    renderScenePass.pReadBuffers[2] = {
         .buffer = renderableIndexBuffer,
         .stage = RG_STAGE_VERTEX_SHADER
     };
-    sceneReadPass.numReadBuffers = 3;
-    sceneReadPass.numDependencies = 1;
-    sceneReadPass.pDependencies[0] = renderableIndicesID;
-    sceneReadPass.function = nullptr;
-    RGAddRenderPass(renderGraph, sceneReadPass);
+    renderScenePass.depthStencilAttachment = {
+        .texture = depthTargetTexture,
+        .stage = RG_STAGE_DEPTH_STENCIL_ATTACHMENT
+    };
+    renderScenePass.pColorAttachments[0] = {
+        .texture = swapchainTextures[0],
+        .stage = RG_STAGE_COLOR_ATTACHMENT_OUTPUT
+    };
+    renderScenePass.numReadBuffers = 3;
+    renderScenePass.numColorAttachments = 1;
+    renderScenePass.function = GfxRenderPassRenderScene;
+    renderScenePass.numDependencies = 1;
+    renderScenePass.pDependencies[0] = renderableIndicesID;
+    RGAddRenderPass(renderGraph, renderScenePass);
 
     RGCompileRenderGraph(renderGraph, indirectRenderGraph);
 
     RGDebugCompiledRenderGraph(indirectRenderGraph);
 }
-void GfxExecuteIndirectRenderGraph(VkCommandBuffer cmd, uint32_t frameIndex)
+void GfxExecuteIndirectRenderGraph(VkCommandBuffer cmd, uint32_t frameIndex, const RGTextureOverride *overrides = nullptr, uint32_t numOverrides = 0)
 {
-    RGExecuteCompiledRenderGraph(&indirectRenderGraph, cmd, frameIndex);
+    RGExecuteCompiledRenderGraph(&indirectRenderGraph, cmd, frameIndex, overrides, numOverrides);
 }
 
 
@@ -1552,57 +1604,50 @@ void GfxCreateSwapchain()
         .imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
         .preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR,
         .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
-        .presentMode = VK_PRESENT_MODE_FIFO_KHR};
+        .presentMode = VK_PRESENT_MODE_FIFO_KHR
+    };
     VK_CHECK(vkCreateSwapchainKHR(device, &swapchainCI, NULL, &swapchain));
 
     VK_CHECK(vkGetSwapchainImagesKHR(device, swapchain, &swapchainImageCount, NULL));
     swapchainImages = (VkImage *)malloc(swapchainImageCount * sizeof(VkImage));
     VK_CHECK(vkGetSwapchainImagesKHR(device, swapchain, &swapchainImageCount, swapchainImages));
     swapchainImageViews = (VkImageView *)malloc(swapchainImageCount * sizeof(VkImageView));
+    swapchainTextures = (TextureID *)malloc(swapchainImageCount * sizeof(TextureID));
 
     for (uint32_t i = 0; i < swapchainImageCount; ++i)
     {
         VkImageViewCreateInfo viewInfo =
-            {
-                .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-                .image = swapchainImages[i],
-                .viewType = VK_IMAGE_VIEW_TYPE_2D,
-                .format = imageFormat,
-                .subresourceRange =
-                    {
-                        .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-                        .levelCount = 1,
-                        .layerCount = 1}};
+        {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+            .image = swapchainImages[i],
+            .viewType = VK_IMAGE_VIEW_TYPE_2D,
+            .format = imageFormat,
+            .subresourceRange =
+                {
+                    .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                    .levelCount = 1,
+                    .layerCount = 1
+                }
+        };
         VK_CHECK(vkCreateImageView(device, &viewInfo, nullptr, &swapchainImageViews[i]));
+        swapchainTextures[i] = RegisterExternalTexture(swapchainImages[i], swapchainImageViews[i], imageFormat, true, false, "Swapchain Image");
     }
-
     VkFormat depthFormat = GfxGetDepthFormat();
 
-    VkImageCreateInfo depthImageCI = {
-        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-        .imageType = VK_IMAGE_TYPE_2D,
-        .format = depthFormat,
-        .extent = {.width = windowWidth, .height = windowHeight, .depth = 1},
-        .mipLevels = 1,
-        .arrayLayers = 1,
-        .samples = VK_SAMPLE_COUNT_1_BIT,
-        .tiling = VK_IMAGE_TILING_OPTIMAL,
-        .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
-        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+    RenderTargetCreateInfo depthRenderTargetInfo =
+    {
+        .name = "Depth Render Target",
+        .width = windowWidth,
+        .height = windowHeight,
+        .format = (uint32_t)depthFormat,
+        .isDepth = true
     };
-
-    VmaAllocationCreateInfo allocCI = {
-        .flags = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT,
-        .usage = VMA_MEMORY_USAGE_AUTO};
-    VK_CHECK(vmaCreateImage(allocator, &depthImageCI, &allocCI, &depthImage, &depthImageAllocation, NULL));
-    vmaSetAllocationName(allocator, depthImageAllocation, "depth image");
-    VkImageViewCreateInfo depthViewCI = {
-        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-        .image = depthImage,
-        .viewType = VK_IMAGE_VIEW_TYPE_2D,
-        .format = depthFormat,
-        .subresourceRange = {.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT, .levelCount = 1, .layerCount = 1}};
-    VK_CHECK(vkCreateImageView(device, &depthViewCI, NULL, &depthImageView));
+    if (depthTargetTexture == INVALID_TEXTURE)
+    {
+        depthTargetTexture = CreateRenderTarget(&depthRenderTargetInfo);
+    } else {
+        RecreateRenderTarget(depthTargetTexture, &depthRenderTargetInfo);
+    }
 }
 
 void GfxDestroySwapchain()
@@ -1614,9 +1659,6 @@ void GfxDestroySwapchain()
     free(swapchainImages);
     free(swapchainImageViews);
     vkDestroySwapchainKHR(device, swapchain, nullptr);
-
-    vmaDestroyImage(allocator, depthImage, depthImageAllocation);
-    vkDestroyImageView(device, depthImageView, nullptr);
 }
 
 void GfxFramebufferResize(GLFWwindow *window, int width, int height)
@@ -2121,6 +2163,9 @@ void GfxInit()
     GfxSetupDebugMessanger();
     GfxSelectDevice();
     GfxCreateDevice();
+    GfxCreateDescriptorPool();
+    GfxCreateBindlessDesc();
+
     #ifdef USE_OPENXR
     GfxCreateOpenXRSession();
     #endif
@@ -2131,7 +2176,6 @@ void GfxInit()
     GfxCreateCommandBuffer();
     AssetLoaderInit();
     GfxCreateShaderData();
-    GfxCreateDescriptorPool();
     GfxCreateImGui();
 #ifdef DESCRIPTOR_HEAP_EXPERIMENTS
     GfxCreateDescriptorHeap();
@@ -2140,9 +2184,6 @@ void GfxInit()
     GfxCreateRenderableIndexBuffer();
     GfxCreateIndirectBuffer();
 
-
-
-    GfxCreateBindlessDesc();
     GfxCreateComputePipelines();
     GfxCreateIndirectRenderGraph();
 }
@@ -2301,74 +2342,8 @@ int GfxRender()
             .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     VK_CHECK(vkBeginCommandBuffer(cmd, &beginInfo));
 
-    GfxExecuteIndirectRenderGraph(cmd, frameIndex);
-
-    VkImageMemoryBarrier2 outputBarriers[] =
-        {
-            {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-             .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-             .srcAccessMask = 0,
-             .dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-             .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-             .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-             .newLayout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
-             .image = swapchainImages[imageIndex],
-             .subresourceRange{.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .layerCount = 1}},
-            {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-             .srcStageMask = VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
-             .srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-             .dstStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT,
-             .dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-             .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-             .newLayout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
-             .image = depthImage,
-             .subresourceRange{.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, .levelCount = 1, .layerCount = 1}}};
-    VkDependencyInfo barrierDependencyInfo =
-        {
-            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-            .imageMemoryBarrierCount = 2,
-            .pImageMemoryBarriers = outputBarriers};
-    vkCmdPipelineBarrier2(cmd, &barrierDependencyInfo);
-
-    VkRenderingAttachmentInfo colorAttachmentInfo =
-        {
-            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-            .imageView = swapchainImageViews[imageIndex],
-            .imageLayout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
-            .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
-            .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
-            .clearValue = {.color = {0.0f, 0.5f, 1.0f, 1.0f}}};
-    VkRenderingAttachmentInfo depthAttachmentInfo =
-        {
-            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-            .imageView = depthImageView,
-            .imageLayout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
-            .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
-            .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
-            .clearValue = {.depthStencil = {1.0f, 0}}};
-
-    VkExtent2D extent =
-        {
-            .width = windowWidth,
-            .height = windowHeight};
-    VkRenderingInfo renderingInfo =
-        {
-            .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
-            .renderArea =
-                {
-                    .extent = {
-                        .width = windowWidth,
-                        .height = windowHeight}},
-            .layerCount = 1,
-            .colorAttachmentCount = 1,
-            .pColorAttachments = &colorAttachmentInfo,
-            .pDepthAttachment = &depthAttachmentInfo};
-    vkCmdBeginRendering(cmd, &renderingInfo);
-
-    GfxRenderScene(cmd);
-
-    ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), cmd);
-    vkCmdEndRendering(cmd);
+    RGTextureOverride swapchainOverride = {swapchainTextures[0], swapchainTextures[imageIndex]};
+    GfxExecuteIndirectRenderGraph(cmd, frameIndex, &swapchainOverride, 1);
 
     VkImageMemoryBarrier2 barrierPresent{
         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,

@@ -183,6 +183,7 @@ static VkPipelineStageFlags2 toVkStage(RGResourceStage stage, RGResourceUsage us
     if (stage & RG_STAGE_COMPUTE_SHADER)         flags |= VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
     if (stage & RG_STAGE_COLOR_ATTACHMENT_OUTPUT) flags |= VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
     if (stage & RG_STAGE_DRAW_INDIRECT)          flags |= VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
+    if (stage & RG_STAGE_DEPTH_STENCIL_ATTACHMENT) flags |= VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
     return flags;
 }
 
@@ -212,7 +213,17 @@ static VkImageLayout toVkLayout(RGResourceUsage usage)
     }
 }
 
-void RGExecuteCompiledRenderGraph(RGCompiledRenderGraph *compiledRenderGraph, VkCommandBuffer cmd, uint32_t frameIndex)
+static TextureID RGResolveTexture(TextureID id, const RGTextureOverride *overrides, uint32_t numOverrides)
+{
+    for (uint32_t i = 0; i < numOverrides; ++i)
+    {
+        if (overrides[i].logicalTexture == id)
+            return overrides[i].actualTexture;
+    }
+    return id;
+}
+
+void RGExecuteCompiledRenderGraph(RGCompiledRenderGraph *compiledRenderGraph, VkCommandBuffer cmd, uint32_t frameIndex, const RGTextureOverride *overrides, uint32_t numOverrides)
 {
     for (uint32_t i = 0; i < compiledRenderGraph->numSteps; ++i)
     {
@@ -249,7 +260,7 @@ void RGExecuteCompiledRenderGraph(RGCompiledRenderGraph *compiledRenderGraph, Vk
                 }
                 else
                 {
-                    Texture *tex = GetTexture(b.texture);
+                    Texture *tex = GetTexture(RGResolveTexture(b.texture, overrides, numOverrides));
                     VkImageLayout oldLayout = (b.previousUsage == RG_USAGE_UNKNOWN) ? tex->imageLayout : toVkLayout(b.previousUsage);
                     VkImageLayout newLayout = toVkLayout(b.newUsage);
                     VkImageAspectFlags aspect = (tex->flags & TEXTURE_FLAG_DEPTH_STENCIL_ATTACHMENT || b.newUsage == RG_USAGE_DEPTH_STENCIL_ATTACHMENT || b.previousUsage == RG_USAGE_DEPTH_STENCIL_ATTACHMENT)
@@ -284,7 +295,23 @@ void RGExecuteCompiledRenderGraph(RGCompiledRenderGraph *compiledRenderGraph, Vk
         }
 
         if (step.renderPass.function)
-            step.renderPass.function(cmd, &step.renderPass);
+        {
+            if (numOverrides > 0)
+            {
+                RGRenderPass resolvedPass = step.renderPass;
+                for (uint16_t k = 0; k < resolvedPass.numColorAttachments; ++k)
+                    resolvedPass.pColorAttachments[k].texture = RGResolveTexture(resolvedPass.pColorAttachments[k].texture, overrides, numOverrides);
+                for (uint16_t k = 0; k < resolvedPass.numTextureReads; ++k)
+                    resolvedPass.pTextureReads[k].texture = RGResolveTexture(resolvedPass.pTextureReads[k].texture, overrides, numOverrides);
+                if (resolvedPass.depthStencilAttachment.texture != INVALID_TEXTURE)
+                    resolvedPass.depthStencilAttachment.texture = RGResolveTexture(resolvedPass.depthStencilAttachment.texture, overrides, numOverrides);
+                step.renderPass.function(cmd, &resolvedPass);
+            }
+            else
+            {
+                step.renderPass.function(cmd, &step.renderPass);
+            }
+        }
     }
 }
 
@@ -310,7 +337,7 @@ void RGTestRenderGraph()
     gbuffer.name = "GBuffer";
     gbuffer.numColorAttachments = 1;
     gbuffer.pColorAttachments[0] = {tex0, RG_STAGE_COLOR_ATTACHMENT_OUTPUT};
-    gbuffer.depthStencilAttachment = {depth0, RG_STAGE_FRAGMENT_SHADER};
+    gbuffer.depthStencilAttachment = {depth0, RG_STAGE_DEPTH_STENCIL_ATTACHMENT};
     gbuffer.numWriteBuffers = 1;
     gbuffer.pWriteBuffers[0] = {buf0, RG_STAGE_COMPUTE_SHADER};
     RGRenderPassID idGBuffer = RGAddRenderPass(renderGraph, gbuffer);

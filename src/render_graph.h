@@ -21,7 +21,8 @@ enum RGResourceStage
     RG_STAGE_FRAGMENT_SHADER = 1 << 2,
     RG_STAGE_COMPUTE_SHADER = 1 << 3,
     RG_STAGE_COLOR_ATTACHMENT_OUTPUT = 1 << 4,
-    RG_STAGE_DRAW_INDIRECT = 1 << 5
+    RG_STAGE_DRAW_INDIRECT = 1 << 5,
+    RG_STAGE_DEPTH_STENCIL_ATTACHMENT = 1 << 6
 };
 enum RGResourceUsage
 {
@@ -113,6 +114,12 @@ RGRenderPassID RGAddRenderPass(RGRenderGraph &renderGraph, RGRenderPass &renderP
 void RGCompileRenderGraph(RGRenderGraph &renderGraph, RGCompiledRenderGraph &compiledRenderGraph);
 void RGDebugCompiledRenderGraph(RGCompiledRenderGraph &compiledRenderGraph);
 
-void RGExecuteCompiledRenderGraph(RGCompiledRenderGraph * compiledRenderGraph, VkCommandBuffer cmd, uint32_t frameIndex = 0);
+struct RGTextureOverride
+{
+    TextureID logicalTexture;
+    TextureID actualTexture;
+};
+
+void RGExecuteCompiledRenderGraph(RGCompiledRenderGraph * compiledRenderGraph, VkCommandBuffer cmd, uint32_t frameIndex = 0, const RGTextureOverride *overrides = nullptr, uint32_t numOverrides = 0);
 
 void RGTestRenderGraph();

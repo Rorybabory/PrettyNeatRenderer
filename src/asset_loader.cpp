@@ -60,6 +60,10 @@ Texture *GetTexture(TextureID id)
 {
     return &textureRegistry[id];
 }
+VkImageView GetTextureViewVK(TextureID id)
+{
+    return textureRegistry[id].imageView;
+}
 
 const char *GetTextureDebugName(TextureID id)
 {
@@ -214,51 +218,55 @@ Mesh *GetMesh(MeshID id)
 {
     return &meshRegistry[id];
 }
-
-TextureID CreateRenderTarget(RenderTargetCreateInfo *createInfo)
+Texture CreateRenderTargetHelper(RenderTargetCreateInfo *createInfo)
 {
     Texture texture;
     // Create Image
     VkImageCreateInfo texImgInfo =
-        {
-            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-            .imageType = VK_IMAGE_TYPE_2D,
-            .format = (VkFormat)createInfo->format,
-            .extent = {.width = createInfo->width, .height = createInfo->height, .depth = 1},
-            .mipLevels = 1,
-            .arrayLayers = 1,
-            .samples = VK_SAMPLE_COUNT_1_BIT,
-            .tiling = VK_IMAGE_TILING_OPTIMAL,
-            .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
-            .initialLayout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL};
+    {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .imageType = VK_IMAGE_TYPE_2D,
+        .format = (VkFormat)createInfo->format,
+        .extent = {.width = createInfo->width, .height = createInfo->height, .depth = 1},
+        .mipLevels = 1,
+        .arrayLayers = 1,
+        .samples = VK_SAMPLE_COUNT_1_BIT,
+        .tiling = VK_IMAGE_TILING_OPTIMAL,
+        .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+        .initialLayout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL
+    };
     VmaAllocationCreateInfo allocCreateInfo =
-        {
-            .usage = VMA_MEMORY_USAGE_AUTO};
+    {
+        .usage = VMA_MEMORY_USAGE_AUTO
+    };
     VK_CHECK(vmaCreateImage(allocator, &texImgInfo, &allocCreateInfo, &texture.image, &texture.allocation, nullptr));
     vmaSetAllocationName(allocator, texture.allocation, createInfo->name);
 
     VkSamplerCreateInfo samplerCreateInfo =
-        {
-            .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
-            .magFilter = VK_FILTER_LINEAR,
-            .minFilter = VK_FILTER_LINEAR,
-            .mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR,
-            .anisotropyEnable = VK_TRUE,
-            .maxAnisotropy = 8.0f,
-            .maxLod = 1.0f};
+    {
+        .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+        .magFilter = VK_FILTER_LINEAR,
+        .minFilter = VK_FILTER_LINEAR,
+        .mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR,
+        .anisotropyEnable = VK_TRUE,
+        .maxAnisotropy = 8.0f,
+        .maxLod = 1.0f
+    };
     VK_CHECK(vkCreateSampler(device, &samplerCreateInfo, nullptr, &texture.sampler));
 
     VkImageViewCreateInfo viewInfo =
-        {
-            .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-            .image = texture.image,
-            .viewType = VK_IMAGE_VIEW_TYPE_2D,
-            .format = texImgInfo.format,
-            .subresourceRange =
-                {
-                    .aspectMask = static_cast<VkImageAspectFlags>(createInfo->isDepth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT),
-                    .levelCount = 1,
-                    .layerCount = 1}};
+    {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+        .image = texture.image,
+        .viewType = VK_IMAGE_VIEW_TYPE_2D,
+        .format = texImgInfo.format,
+        .subresourceRange =
+            {
+                .aspectMask = static_cast<VkImageAspectFlags>(createInfo->isDepth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT),
+                .levelCount = 1,
+                .layerCount = 1
+            }
+    };
     VK_CHECK(vkCreateImageView(device, &viewInfo, nullptr, &texture.imageView));
 
     texture.imageLayout = VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL;
@@ -266,10 +274,24 @@ TextureID CreateRenderTarget(RenderTargetCreateInfo *createInfo)
     texture.layerCount = 1;
     texture.flags = createInfo->isDepth ? TEXTURE_FLAG_DEPTH_STENCIL_ATTACHMENT : TEXTURE_FLAG_COLOR_ATTACHMENT;
     texture.debug_name = createInfo->name;
-
+    return texture;
+}
+TextureID CreateRenderTarget(RenderTargetCreateInfo *createInfo)
+{
+    Texture texture = CreateRenderTargetHelper(createInfo);
     textureRegistry[textureRegistryCount] = texture;
     GfxUpdateTextures(&texture, 1, textureRegistryCount);
     return (TextureID)textureRegistryCount++;
+}
+
+void RecreateRenderTarget(TextureID texture, RenderTargetCreateInfo *createInfo)
+{
+    Texture * originalTexture = &textureRegistry[texture];
+    vmaDestroyImage(allocator, originalTexture->image, originalTexture->allocation);
+    vkDestroySampler(device, originalTexture->sampler, nullptr);
+    vkDestroyImageView(device, originalTexture->imageView, nullptr);
+    textureRegistry[texture] = CreateRenderTargetHelper(createInfo);
+    GfxUpdateTextures(&textureRegistry[texture], 1, texture);
 }
 
 TextureID LoadTexture(TextureLoadInfo *loadInfo)
@@ -428,13 +450,39 @@ TextureID LoadTexture(TextureLoadInfo *loadInfo)
 
     return (TextureID)textureRegistryCount++;
 }
+
+TextureID RegisterExternalTexture(VkImage image, VkImageView view, VkFormat format, bool isColorAttachment, bool isDepthAttachment, const char * name)
+{
+    Texture texture = {};
+    texture.image = image;
+    texture.imageView = view;
+    texture.format = format;
+    texture.layerCount = 1;
+    texture.flags = (TextureFlags)TEXTURE_FLAG_EXTERNAL;
+    if (isColorAttachment)
+    {
+        texture.flags = (TextureFlags)(texture.flags | TEXTURE_FLAG_COLOR_ATTACHMENT);
+    }
+    if (isDepthAttachment)
+    {
+        texture.flags = (TextureFlags)(texture.flags | TEXTURE_FLAG_DEPTH_STENCIL_ATTACHMENT);
+    }
+    texture.debug_name = name;
+    textureRegistry[textureRegistryCount] = texture;
+    return (TextureID)textureRegistryCount++;
+}
+
 void ClearTextureRegistry()
 {
     for (uint32_t i = 0; i < textureRegistryCount; ++i)
     {
-        vmaDestroyImage(allocator, textureRegistry[i].image, textureRegistry[i].allocation);
-        vkDestroySampler(device, textureRegistry[i].sampler, nullptr);
-        vkDestroyImageView(device, textureRegistry[i].imageView, nullptr);
+        if (!(textureRegistry[i].flags & TEXTURE_FLAG_EXTERNAL))
+        {
+            vmaDestroyImage(allocator, textureRegistry[i].image, textureRegistry[i].allocation);
+            vkDestroySampler(device, textureRegistry[i].sampler, nullptr);
+            vkDestroyImageView(device, textureRegistry[i].imageView, nullptr);
+        }
+        
     }
 }
 Pipeline LoadComputePipeline(PipelineLoadInfo *pipelineInfo, VkShaderModule shaderModule)
