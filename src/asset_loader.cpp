@@ -5,8 +5,11 @@
 #include <assimp/postprocess.h>
 #include <assimp/scene.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstring>
+#include <string>
+#include <unordered_map>
 #include <ktx.h>
 #include <vk_mem_alloc.h>
 #include "volk.h"
@@ -20,7 +23,7 @@
 
 #include "vulkan_renderer.h"
 
-const uint32_t SCRATCH_BUFFER_SIZE = 1 << 24;
+const uint32_t SCRATCH_BUFFER_SIZE = 1 << 26;
 const uint32_t MESH_BUFFER_SIZE = 1 << 26;
 
 extern VmaAllocator allocator;
@@ -41,6 +44,7 @@ uint32_t meshRegistryCount = 0;
 
 Texture textureRegistry[MAX_TEXTURES];
 uint32_t textureRegistryCount = 0;
+static std::unordered_map<std::string, TextureID> textureCache;
 
 Buffer bufferRegistry[MAX_BUFFERS];
 uint32_t bufferRegistryCount = 0;
@@ -124,34 +128,39 @@ void AssetLoaderInit()
     indexBuffer = CreateBuffer(&indexBufferCreateInfo);
 }
 
-MeshID LoadMesh(MeshLoadInfo *loadInfo)
+MeshID LoadMeshHelper(aiMesh *assimpMesh, MeshLoadInfo * loadInfo)
 {
-    Mesh mesh = {};
-    const aiScene *scene = aiImportFile(loadInfo->filename,
-                                        aiProcess_CalcTangentSpace |
-                                            aiProcess_Triangulate |
-                                            aiProcess_SortByPType);
-    if (!scene)
+    if (meshRegistryCount >= MAX_MESHES)
     {
-        spdlog::error("AssetLoader: {}", aiGetErrorString());
+        spdlog::error("AssetLoader: Exceeded MAX_MESHES ({})", MAX_MESHES);
         return -1;
     }
-    if (!scene->HasMeshes())
+    if (assimpMesh->mNumVertices == 0 || assimpMesh->mNumFaces == 0)
     {
-        spdlog::error("AssetLoader: {} does not contain any meshes!", loadInfo->filename);
+        spdlog::error("AssetLoader: Mesh has no vertices or faces");
+        return -1;
+    }
+    if (assimpMesh->mNumVertices > MAX_VERTICES || assimpMesh->mNumFaces * 3 > MAX_INDICES)
+    {
+        spdlog::error("AssetLoader: Mesh exceeds MAX_VERTICES/MAX_INDICES");
         return -1;
     }
 
+    Mesh mesh = {};
     mesh.bbMin = glm::vec3(10000000.0f, 10000000.0f, 100000000.0f);
     mesh.bbMax = glm::vec3(-10000000.0f, -10000000.0f, -100000000.0f);
 
-    aiMesh *assimpMesh = scene->mMeshes[0];
-
+    bool hasNormals = assimpMesh->HasNormals();
+    bool hasUVs = assimpMesh->HasTextureCoords(0);
     for (uint32_t i = 0; i < assimpMesh->mNumVertices; ++i)
     {
         cpuScratchVertices[i].mPos = {assimpMesh->mVertices[i].x, assimpMesh->mVertices[i].y, assimpMesh->mVertices[i].z};
-        cpuScratchVertices[i].mNormal = {assimpMesh->mNormals[i].x, assimpMesh->mNormals[i].y, assimpMesh->mNormals[i].z};
-        cpuScratchVertices[i].mUv = {assimpMesh->mTextureCoords[0][i].x, assimpMesh->mTextureCoords[0][i].y};
+        cpuScratchVertices[i].mNormal = hasNormals
+            ? glm::vec3{assimpMesh->mNormals[i].x, assimpMesh->mNormals[i].y, assimpMesh->mNormals[i].z}
+            : glm::vec3{0.0f, 1.0f, 0.0f};
+        cpuScratchVertices[i].mUv = hasUVs
+            ? glm::vec2{assimpMesh->mTextureCoords[0][i].x, assimpMesh->mTextureCoords[0][i].y}
+            : glm::vec2{0.0f, 0.0f};
 
         mesh.bbMin = glm::min(cpuScratchVertices[i].mPos, mesh.bbMin);
         mesh.bbMax = glm::max(cpuScratchVertices[i].mPos, mesh.bbMax);
@@ -166,7 +175,16 @@ MeshID LoadMesh(MeshLoadInfo *loadInfo)
 
     VkDeviceSize vertexSize = assimpMesh->mNumVertices * sizeof(Vertex);
     VkDeviceSize indexSize = mesh.indexCount * sizeof(uint32_t);
-    aiReleaseImport(scene);
+    if (vertexSize + indexSize > SCRATCH_BUFFER_SIZE)
+    {
+        spdlog::error("AssetLoader: Mesh exceeds SCRATCH_BUFFER_SIZE ({} > {})", vertexSize + indexSize, SCRATCH_BUFFER_SIZE);
+        return -1;
+    }
+    if (meshVertexBufferSize + vertexSize > MESH_BUFFER_SIZE || meshIndexBufferSize + indexSize > MESH_BUFFER_SIZE)
+    {
+        spdlog::error("AssetLoader: Mesh exceeds MESH_BUFFER_SIZE");
+        return -1;
+    }
 
     // Copy CPU Scratch Vertex and Index buffers to Mapped GPU Memory
     memcpy(((char *)GetBufferMappedAddress(scratchBuffer)), cpuScratchVertices, vertexSize);
@@ -196,7 +214,11 @@ MeshID LoadMesh(MeshLoadInfo *loadInfo)
     vkCmdCopyBuffer(copyCmdBuffer, GetBufferVK(scratchBuffer), GetBufferVK(indexBuffer), 1, &indexBufferCopy);
     vkEndCommandBuffer(copyCmdBuffer);
 
-    // Submit to our graphics queue
+    // Submit to our graphics queue and wait for the copy to complete before reusing scratchBuffer
+    VkFenceCreateInfo fenceInfo = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VkFence copyFence = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateFence(device, &fenceInfo, nullptr, &copyFence));
+
     VkQueue queue = GfxGetQueue();
     VkSubmitInfo submitInfo =
         {
@@ -204,7 +226,10 @@ MeshID LoadMesh(MeshLoadInfo *loadInfo)
             .commandBufferCount = 1,
             .pCommandBuffers = &copyCmdBuffer};
 
-    vkQueueSubmit(queue, 1, &submitInfo, nullptr);
+    VK_CHECK(vkQueueSubmit(queue, 1, &submitInfo, copyFence));
+    VK_CHECK(vkWaitForFences(device, 1, &copyFence, VK_TRUE, UINT64_MAX));
+    vkDestroyFence(device, copyFence, nullptr);
+    vkFreeCommandBuffers(device, GfxGetCommandPool(), 1, &copyCmdBuffer);
 
     // Add the LODs
     for (uint32_t i = 0; i < loadInfo->numLods; ++i)
@@ -219,6 +244,88 @@ MeshID LoadMesh(MeshLoadInfo *loadInfo)
     return (MeshID)(meshRegistryCount - 1);
 }
 
+MeshID LoadMesh(MeshLoadInfo *loadInfo)
+{
+    const aiScene *scene = aiImportFile(loadInfo->filename,
+                                        aiProcess_CalcTangentSpace |
+                                            aiProcess_Triangulate |
+                                            aiProcess_SortByPType);
+    if (!scene)
+    {
+        spdlog::error("AssetLoader: {}", aiGetErrorString());
+        return -1;
+    }
+    if (!scene->HasMeshes())
+    {
+        spdlog::error("AssetLoader: {} does not contain any meshes!", loadInfo->filename);
+        return -1;
+    }
+
+    aiMesh *assimpMesh = scene->mMeshes[0];
+    MeshID mesh = LoadMeshHelper(assimpMesh, loadInfo);
+    aiReleaseImport(scene);
+    return mesh;
+}
+void LoadMeshList(MeshLoadInfo *loadInfo, MeshList * list)
+{
+    const aiScene *scene = aiImportFile(loadInfo->filename,
+                                        aiProcess_CalcTangentSpace |
+                                            aiProcess_Triangulate |
+                                            aiProcess_SortByPType | 
+                                            aiProcess_FlipUVs);
+    list->size = 0;
+    if (!scene)
+    {
+        spdlog::error("AssetLoader: {}", aiGetErrorString());
+        return;
+    }
+    if (!scene->HasMeshes())
+    {
+        spdlog::error("AssetLoader: {} does not contain any meshes!", loadInfo->filename);
+        return;
+    }
+
+    list->size = scene->mNumMeshes;
+    for (uint32_t i = 0; i < scene->mNumMeshes; ++i)
+    {
+        aiMesh *assimpMesh = scene->mMeshes[i];
+        MeshID mesh = LoadMeshHelper(assimpMesh, loadInfo);
+        list->meshes[i] = mesh;
+        if (assimpMesh->mMaterialIndex >= 0)
+        {
+            aiMaterial * material = scene->mMaterials[assimpMesh->mMaterialIndex];
+            aiString path;
+            const char * path_cstr = path.C_Str();
+            TextureLoadInfo loadInfo{};
+            if (material->GetTexture(aiTextureType_DIFFUSE, 0, &path) == aiReturn_SUCCESS)
+            {
+                loadInfo = {.filename = path_cstr};
+                TextureID tex = LoadTexture(&loadInfo);
+                list->textures[4 * i + 0] = tex;
+            }else {
+                list->textures[4 * i + 0] = 0;
+            }
+            if (material->GetTexture(aiTextureType_HEIGHT, 0, &path) == aiReturn_SUCCESS)
+            {
+                loadInfo = {.filename = path_cstr};
+                TextureID tex = LoadTexture(&loadInfo);
+                list->textures[4 * i + 1] = tex;
+            }else {
+                list->textures[4 * i + 1] = 0;
+            }
+            if (material->GetTexture(aiTextureType_OPACITY, 0, &path) == aiReturn_SUCCESS)
+            {
+                loadInfo = {.filename = path_cstr};
+                TextureID tex = LoadTexture(&loadInfo);
+                list->textures[4 * i + 2] = tex;
+            }else {
+                list->textures[4 * i + 2] = 0;
+            }
+
+        }
+    }
+    aiReleaseImport(scene);
+}
 Mesh *GetMesh(MeshID id)
 {
     return &meshRegistry[id];
@@ -301,6 +408,23 @@ void RecreateRenderTarget(TextureID texture, RenderTargetCreateInfo *createInfo)
 
 TextureID LoadTexture(TextureLoadInfo *loadInfo)
 {
+    if (!loadInfo || !loadInfo->filename)
+    {
+        return INVALID_TEXTURE;
+    }
+
+    auto cached = textureCache.find(loadInfo->filename);
+    if (cached != textureCache.end())
+    {
+        return cached->second;
+    }
+
+    if (textureRegistryCount >= MAX_TEXTURES)
+    {
+        spdlog::error("AssetLoader: Exceeded MAX_TEXTURES ({}) while loading {}", MAX_TEXTURES, loadInfo->filename);
+        return INVALID_TEXTURE;
+    }
+
     Texture texture;
     // Load Texture
     ktxTexture *ktxTexture{nullptr};
@@ -309,6 +433,13 @@ TextureID LoadTexture(TextureLoadInfo *loadInfo)
     if (ktxTexture == NULL)
     {
         spdlog::error("AssetLoader: Failed to load: {}", loadInfo->filename);
+        return INVALID_TEXTURE;
+    }
+
+    if (ktxTexture->dataSize > SCRATCH_BUFFER_SIZE)
+    {
+        spdlog::error("AssetLoader: Texture {} exceeds SCRATCH_BUFFER_SIZE ({} > {})", loadInfo->filename, ktxTexture->dataSize, SCRATCH_BUFFER_SIZE);
+        ktxTexture_Destroy(ktxTexture);
         return INVALID_TEXTURE;
     }
 
@@ -381,7 +512,10 @@ TextureID LoadTexture(TextureLoadInfo *loadInfo)
                 .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
                 .mipLevel = i,
                 .layerCount = 1},
-            .imageExtent = {.width = ktxTexture->baseWidth >> i, .height = ktxTexture->baseHeight >> i, .depth = 1}};
+            .imageExtent = {
+                .width = std::max(1u, ktxTexture->baseWidth >> i),
+                .height = std::max(1u, ktxTexture->baseHeight >> i),
+                .depth = 1}};
     }
     vkCmdCopyBufferToImage(
         cbOneTime,
@@ -413,8 +547,10 @@ TextureID LoadTexture(TextureLoadInfo *loadInfo)
         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
         .commandBufferCount = 1,
         .pCommandBuffers = &cbOneTime};
-    vkQueueSubmit(graphicsQueue, 1, &oneTimeSubmitInfo, fenceOneTime);
-    vkWaitForFences(device, 1, &fenceOneTime, VK_TRUE, UINT64_MAX);
+    VK_CHECK(vkQueueSubmit(graphicsQueue, 1, &oneTimeSubmitInfo, fenceOneTime));
+    VK_CHECK(vkWaitForFences(device, 1, &fenceOneTime, VK_TRUE, UINT64_MAX));
+    free(copyRegions);
+    vkFreeCommandBuffers(device, commandPool, 1, &cbOneTime);
 
     VkSamplerCreateInfo samplerCreateInfo =
         {
@@ -436,7 +572,7 @@ TextureID LoadTexture(TextureLoadInfo *loadInfo)
             .subresourceRange =
             {
                 .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-                .levelCount = 1,
+                .levelCount = ktxTexture->numLevels,
                 .layerCount = 1
             }
         };
@@ -446,7 +582,8 @@ TextureID LoadTexture(TextureLoadInfo *loadInfo)
     texture.format = texImgInfo.format;
     texture.layerCount = ktxTexture->numLayers;
     texture.flags = TEXTURE_FLAG_NONE;
-    texture.debug_name = loadInfo->filename;
+    auto [it, _] = textureCache.emplace(loadInfo->filename, (TextureID)textureRegistryCount);
+    texture.debug_name = it->first.c_str();
     ktxTexture_Destroy(ktxTexture);
     vkDestroyFence(device, fenceOneTime, nullptr);
 

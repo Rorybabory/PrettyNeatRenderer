@@ -1240,7 +1240,7 @@ void GfxCreateSwapchain()
         .imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
         .preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR,
         .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
-        .presentMode = VK_PRESENT_MODE_FIFO_KHR
+        .presentMode = VK_PRESENT_MODE_IMMEDIATE_KHR
     };
     VK_CHECK(vkCreateSwapchainKHR(device, &swapchainCI, NULL, &swapchain));
 

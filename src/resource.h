@@ -8,7 +8,7 @@
 #define MAX_RENDERABLES 1048576
 #define MAX_PIPELINES 65535
 #define MAX_MESHES 65535
-#define MAX_TEXTURES 512
+#define MAX_TEXTURES 8192
 #define MAX_BUFFERS 1024
 #define INVALID_TEXTURE UINT16_MAX
 #define MAX_DESCRIPTOR_SETS 4
@@ -39,6 +39,14 @@ struct Mesh
     uint16_t numLods;
     uint16_t padding;
 };
+
+struct MeshList
+{
+    MeshID meshes[1024];
+    TextureID textures[4096];
+    uint32_t size;
+};
+
 enum BufferFlags
 {
     BUFFER_FLAG_MAPPED = 1 << 1,
@@ -117,7 +125,7 @@ struct GlobalData
 {
     glm::mat4 proj;
     glm::mat4 view;
-    glm::vec4 lightPos{0.0f, -10.0f, 10.0f, 1.0f};
+    glm::vec4 lightPos{0.0f, -1000.0f, 1000.0f, 1.0f};
     glm::vec4 frustumPlanes[6];
     glm::vec4 cameraPos{0.0f, 0.0f, 0.0f, 1.0f};
 };

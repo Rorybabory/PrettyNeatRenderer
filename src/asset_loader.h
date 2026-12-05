@@ -13,6 +13,7 @@ struct MeshLoadInfo
     uint16_t numLods = 0;
 };
 MeshID LoadMesh(MeshLoadInfo *loadInfo);
+void LoadMeshList(MeshLoadInfo *loadInfo, MeshList * list);
 Mesh *GetMesh(MeshID id);
 const Mesh *GetMeshRegistry();
 uint32_t GetNumMeshes();

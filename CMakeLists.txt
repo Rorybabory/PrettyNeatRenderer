@@ -165,19 +165,29 @@ add_custom_target(Shaders ALL
 add_dependencies(Renderer Shaders)
 
 # 4. Texture Conversion
-file(GLOB TEXTURES "textures/*.png" "textures/*.jpg")
+file(GLOB_RECURSE TEXTURES "${CMAKE_CURRENT_SOURCE_DIR}/textures/*.png" "${CMAKE_CURRENT_SOURCE_DIR}/textures/*.jpg")
 file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/textures")
 set(KTX_OUT "")
 
 foreach(IMG IN LISTS TEXTURES)
-    get_filename_component(NAME ${IMG} NAME_WE)
-    set(OUT "${CMAKE_BINARY_DIR}/textures/${NAME}.ktx2")
+    file(RELATIVE_PATH REL_PATH "${CMAKE_CURRENT_SOURCE_DIR}/textures" "${IMG}")
+    get_filename_component(REL_DIR "${REL_PATH}" DIRECTORY)
+    get_filename_component(NAME "${IMG}" NAME_WE)
+
+    if(REL_DIR)
+        set(OUT_DIR "${CMAKE_BINARY_DIR}/textures/${REL_DIR}")
+    else()
+        set(OUT_DIR "${CMAKE_BINARY_DIR}/textures")
+    endif()
+
+    file(MAKE_DIRECTORY "${OUT_DIR}")
+    set(OUT "${OUT_DIR}/${NAME}.ktx2")
     
     add_custom_command(
         OUTPUT ${OUT} 
-        COMMAND ${KTX_CLI} create --format VK_FORMAT_R8G8B8A8_SRGB ${IMG} ${OUT} 
+        COMMAND ${KTX_CLI} create --format VK_FORMAT_R8G8B8A8_SRGB --assign-tf srgb --generate-mipmap "${IMG}" "${OUT}"
         DEPENDS ${IMG}
-        COMMENT "Converting ${NAME} to KTX2..."
+        COMMENT "Converting ${REL_PATH} to KTX2..."
     )
     list(APPEND KTX_OUT ${OUT})
 endforeach()

@@ -8,3 +8,4 @@ void DemoIndirect_Render(VkCommandBuffer cmd);
 void DemoIndirect_OnResize(uint32_t width, uint32_t height);
 void DemoIndirect_SetGlobalData(const GlobalData *pGlobalData, uint32_t viewIndex = 0);
 void DemoIndirect_MonkeyCubeScene();
+void DemoIndirect_SponzaScene();

@@ -7,7 +7,7 @@
 #include <imgui_impl_vulkan.h>
 #include <string.h>
 
-static RGCompiledRenderGraph indirectRenderGraph;
+static RGCompiledRenderGraph compiledRenderGraph;
 static Scene currentScene;
 
 static BufferID indirectDataBuffer;
@@ -47,6 +47,7 @@ struct MatGenericPushConstants
     VkDeviceAddress globalDataAddress;
     VkDeviceAddress renderableDataAddress;
     VkDeviceAddress renderableIndexAddress;
+    bool useIndices;
 };
 
 static PipelineID pipelineClearIndirectCS;
@@ -118,11 +119,62 @@ void GfxRenderPassRenderableIndices(VkCommandBuffer cmd, RGRenderPass *pRenderPa
     vkCmdPushConstants(cmd, GetPipeline(pipelineIndicesIndirectCS)->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(CalculateIndicesPushConstants), &calculateIndicesPushConstants);
     vkCmdDispatch(cmd, (currentScene.numRenderables + 63) / 64, 1, 1);
 }
-static void GfxRenderScene(VkCommandBuffer &cmd
+static void GfxRenderScene(VkCommandBuffer &cmd, bool useIndices
 #ifdef USE_OPENXR
     , uint32_t viewID = 0
 #endif
 );
+
+void GfxRenderPassRenderSceneIndirect(VkCommandBuffer cmd, RGRenderPass *pRenderPass)
+{
+#ifdef USE_OPENXR
+    uint32_t xrViewID = GfxGetXRViewID();
+    VkImageView colorView = GfxGetXRCurrentColorImageView();
+    VkImageView depthView = GfxGetXRCurrentDepthImageView();
+    VkExtent2D renderExtent = GfxGetXRViewExtent(xrViewID);
+#else
+    VkImageView colorView = GfxGetCurrentSwapchainImageView();
+    VkImageView depthView = GetTextureViewVK(depthTargetTexture);
+    VkExtent2D renderExtent = GfxGetWindowExtent();
+#endif
+
+    VkRenderingAttachmentInfo colorAttachmentInfo =
+        {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = colorView,
+            .imageLayout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+            .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+            .clearValue = {.color = {0.0f, 0.5f, 1.0f, 1.0f}}};
+    VkRenderingAttachmentInfo depthAttachmentInfo =
+        {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = depthView,
+            .imageLayout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+            .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+            .clearValue = {.depthStencil = {1.0f, 0}}};
+
+    VkRenderingInfo renderingInfo =
+        {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+            .renderArea =
+                {
+                    .extent = renderExtent},
+            .layerCount = 1,
+            .colorAttachmentCount = 1,
+            .pColorAttachments = &colorAttachmentInfo,
+            .pDepthAttachment = &depthAttachmentInfo};
+    vkCmdBeginRendering(cmd, &renderingInfo);
+
+#ifdef USE_OPENXR
+    GfxRenderScene(cmd, true, xrViewID);
+#else
+    GfxRenderScene(cmd, true);
+    ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), cmd);
+#endif
+    vkCmdEndRendering(cmd);
+}
 
 void GfxRenderPassRenderScene(VkCommandBuffer cmd, RGRenderPass *pRenderPass)
 {
@@ -167,9 +219,9 @@ void GfxRenderPassRenderScene(VkCommandBuffer cmd, RGRenderPass *pRenderPass)
     vkCmdBeginRendering(cmd, &renderingInfo);
 
 #ifdef USE_OPENXR
-    GfxRenderScene(cmd, xrViewID);
+    GfxRenderScene(cmd, false, xrViewID);
 #else
-    GfxRenderScene(cmd);
+    GfxRenderScene(cmd, false);
     ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), cmd);
 #endif
     vkCmdEndRendering(cmd);
@@ -179,7 +231,37 @@ void GfxRenderPassRenderScene(VkCommandBuffer cmd, RGRenderPass *pRenderPass)
 void GfxCreateRenderGraph()
 {
     RGRenderGraph renderGraph = {};
-    indirectRenderGraph = {};
+    // ------------ Render Scene ----------------------------------------------------------------
+    RGRenderPass renderScenePass = {};
+    renderScenePass.name = "Scene Rendering";
+    
+    renderScenePass.pReadBuffers[0] = {
+        .buffer = renderableDataBuffer,
+        .stage = RG_STAGE_VERTEX_SHADER
+    };
+    renderScenePass.depthStencilAttachment = {
+        .texture = depthTargetTexture,
+        .stage = RG_STAGE_DEPTH_STENCIL_ATTACHMENT
+    };
+    renderScenePass.pColorAttachments[0] = {
+        .texture = GfxGetSwapchainTexture(0),
+        .stage = RG_STAGE_COLOR_ATTACHMENT_OUTPUT
+    };
+    renderScenePass.numReadBuffers = 1;
+    renderScenePass.numColorAttachments = 1;
+    renderScenePass.function = GfxRenderPassRenderScene;
+    renderScenePass.numDependencies = 0;
+    RGAddRenderPass(renderGraph, renderScenePass);
+
+    RGCompileRenderGraph(renderGraph, compiledRenderGraph);
+
+    RGDebugCompiledRenderGraph(compiledRenderGraph);
+}
+
+void GfxCreateIndirectRenderGraph()
+{
+    RGRenderGraph renderGraph = {};
+    compiledRenderGraph = {};
 
 
     // ------------ Clear Pass (Clears the contents of the Indirect Buffer) -----------------------
@@ -303,18 +385,18 @@ void GfxCreateRenderGraph()
     };
     renderScenePass.numReadBuffers = 3;
     renderScenePass.numColorAttachments = 1;
-    renderScenePass.function = GfxRenderPassRenderScene;
+    renderScenePass.function = GfxRenderPassRenderSceneIndirect;
     renderScenePass.numDependencies = 1;
     renderScenePass.pDependencies[0] = renderableIndicesID;
     RGAddRenderPass(renderGraph, renderScenePass);
 
-    RGCompileRenderGraph(renderGraph, indirectRenderGraph);
+    RGCompileRenderGraph(renderGraph, compiledRenderGraph);
 
-    RGDebugCompiledRenderGraph(indirectRenderGraph);
+    RGDebugCompiledRenderGraph(compiledRenderGraph);
 }
 static void GfxExecuteRenderGraph(VkCommandBuffer cmd, uint32_t frameIndex, const RGTextureOverride *overrides = nullptr, uint32_t numOverrides = 0)
 {
-    RGExecuteCompiledRenderGraph(&indirectRenderGraph, cmd, frameIndex, overrides, numOverrides);
+    RGExecuteCompiledRenderGraph(&compiledRenderGraph, cmd, frameIndex, overrides, numOverrides);
 }
 
 void GfxCreateComputePipelines()
@@ -369,7 +451,7 @@ static void GfxSetViewportAndScissors(VkCommandBuffer &cmd, uint32_t width, uint
     vkCmdSetScissor(cmd, 0, 1, &scissor);
 }
 
-static void GfxRenderScene(VkCommandBuffer &cmd
+static void GfxRenderScene(VkCommandBuffer &cmd, bool useIndices
 #ifdef USE_OPENXR
     , uint32_t viewID
 #endif
@@ -385,9 +467,7 @@ static void GfxRenderScene(VkCommandBuffer &cmd
     uint32_t frameIndex = GfxGetFrameIndex();
     Pipeline *pipeline = GetPipeline(pipelineDefaultScene);
 
-#ifdef DESCRIPTOR_HEAP_EXPERIMENTS
-    GfxBindDescriptorHeaps();
-#else
+
     VkDescriptorSet descriptorSetTex = GfxGetDescriptorSetTextures();
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline->layout, 0, 1, &descriptorSetTex, 0, nullptr);
 
@@ -401,10 +481,10 @@ static void GfxRenderScene(VkCommandBuffer &cmd
     {
         .globalDataAddress = globalDataAddress,
         .renderableDataAddress = GetBufferDeviceAddress(renderableDataBuffer, frameIndex),
-        .renderableIndexAddress = GetBufferDeviceAddress(renderableIndexBuffer, frameIndex)
+        .renderableIndexAddress = GetBufferDeviceAddress(renderableIndexBuffer, frameIndex),
+        .useIndices = useIndices
     };
     vkCmdPushConstants(cmd, pipeline->layout, VK_SHADER_STAGE_ALL, 0, sizeof(MatGenericPushConstants), &matPushConstants);
-#endif
 
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline->pipeline);
     VkDeviceSize vOffset{0};
@@ -412,7 +492,16 @@ static void GfxRenderScene(VkCommandBuffer &cmd
     vkCmdBindVertexBuffers(cmd, 0, 1, &vertBuffer, &vOffset);
     vkCmdBindIndexBuffer(cmd, GetMeshIndexBuffer(), 0, VK_INDEX_TYPE_UINT32);
 
-    vkCmdDrawIndexedIndirect(cmd, GetBufferVK(indirectDataBuffer, frameIndex), 0, (uint32_t)GetNumMeshes(), sizeof(Mesh));
+    if (useIndices)
+    {
+        vkCmdDrawIndexedIndirect(cmd, GetBufferVK(indirectDataBuffer, frameIndex), 0, (uint32_t)GetNumMeshes(), sizeof(Mesh));
+    }else {
+        for (uint32_t i = 0; i < currentScene.numRenderables; ++i)
+        {
+            const Mesh mesh = GetMeshRegistry()[currentScene.pRenderableData[i].mesh];
+            vkCmdDrawIndexed(cmd, mesh.indexCount, 1, mesh.firstIndex, mesh.vertexOffset, i);
+        }
+    }
 }
 
 static void DemoIndirect_CreateBuffers()
@@ -501,7 +590,32 @@ static void DemoIndirect_SetRenderableData(Scene *pScene)
         memcpy(GetBufferMappedAddress(renderableDataBuffer, i), pScene->pRenderableData, sizeof(RenderableData) * pScene->numRenderables);
     }
 }
-
+void DemoIndirect_SponzaScene()
+{
+    DemoIndirect_CreateScene(&currentScene);
+    MeshLoadInfo meshLoadInfo = 
+    {
+        .filename = "meshes/sponza.obj"
+    };
+    MeshList meshList = {};
+    LoadMeshList(&meshLoadInfo, &meshList);
+    for (uint32_t i = 0; i < meshList.size; ++i)
+    {
+        RenderableCreateInfo renderableInfo =
+        {
+            .textureIDs = {
+                meshList.textures[4 * i + 0],
+                meshList.textures[4 * i + 1],
+                meshList.textures[4 * i + 2],
+            },
+            .transform = GfxGenerateModelMatrix(glm::vec3(0.0f, 0.0f, 0.0f), glm::vec3(0.01f, 0.01f, 0.01f), glm::vec3(0.0f, 0.0f, 0.0f)),
+            .tint = glm::vec4(1.0f, 1.0f, 1.0f, 1.0f),
+            .meshID = meshList.meshes[i],
+        };
+        DemoIndirect_SceneAddRenderable(currentScene, &renderableInfo);
+    }
+    DemoIndirect_SetRenderableData(&currentScene);
+}
 void DemoIndirect_MonkeyCubeScene()
 {
     DemoIndirect_CreateScene(&currentScene);
@@ -646,8 +760,10 @@ void DemoIndirect_Init()
     DemoIndirect_CreateBuffers();
     GfxCreateComputePipelines();
     DemoIndirect_CreateDefaultPipeline();
-    GfxCreateRenderGraph();
-    DemoIndirect_MonkeyCubeScene();
+    // GfxCreateRenderGraph();
+    GfxCreateIndirectRenderGraph();
+    // DemoIndirect_MonkeyCubeScene();
+    DemoIndirect_SponzaScene();
 }
 
 void DemoIndirect_Render(VkCommandBuffer cmd)
