@@ -7,7 +7,11 @@
 #include <imgui_impl_vulkan.h>
 #include <string.h>
 
-static RGCompiledRenderGraph compiledRenderGraph;
+static RGCompiledRenderGraph compiledBaseRenderGraph;
+static RGCompiledRenderGraph compiledIndirectRenderGraph;
+
+bool useIndirectRenderGraph = false;
+
 static Scene currentScene;
 
 static BufferID indirectDataBuffer;
@@ -47,7 +51,7 @@ struct MatGenericPushConstants
     VkDeviceAddress globalDataAddress;
     VkDeviceAddress renderableDataAddress;
     VkDeviceAddress renderableIndexAddress;
-    bool useIndices;
+    uint32_t useIndices;
 };
 
 static PipelineID pipelineClearIndirectCS;
@@ -253,15 +257,15 @@ void GfxCreateRenderGraph()
     renderScenePass.numDependencies = 0;
     RGAddRenderPass(renderGraph, renderScenePass);
 
-    RGCompileRenderGraph(renderGraph, compiledRenderGraph);
+    RGCompileRenderGraph(renderGraph, compiledBaseRenderGraph);
 
-    RGDebugCompiledRenderGraph(compiledRenderGraph);
+    RGDebugCompiledRenderGraph(compiledBaseRenderGraph);
 }
 
 void GfxCreateIndirectRenderGraph()
 {
     RGRenderGraph renderGraph = {};
-    compiledRenderGraph = {};
+    compiledIndirectRenderGraph = {};
 
 
     // ------------ Clear Pass (Clears the contents of the Indirect Buffer) -----------------------
@@ -390,13 +394,18 @@ void GfxCreateIndirectRenderGraph()
     renderScenePass.pDependencies[0] = renderableIndicesID;
     RGAddRenderPass(renderGraph, renderScenePass);
 
-    RGCompileRenderGraph(renderGraph, compiledRenderGraph);
+    RGCompileRenderGraph(renderGraph, compiledIndirectRenderGraph);
 
-    RGDebugCompiledRenderGraph(compiledRenderGraph);
+    RGDebugCompiledRenderGraph(compiledIndirectRenderGraph);
 }
 static void GfxExecuteRenderGraph(VkCommandBuffer cmd, uint32_t frameIndex, const RGTextureOverride *overrides = nullptr, uint32_t numOverrides = 0)
 {
-    RGExecuteCompiledRenderGraph(&compiledRenderGraph, cmd, frameIndex, overrides, numOverrides);
+    if (useIndirectRenderGraph)
+    {
+        RGExecuteCompiledRenderGraph(&compiledIndirectRenderGraph, cmd, frameIndex, overrides, numOverrides);
+    }else {
+        RGExecuteCompiledRenderGraph(&compiledBaseRenderGraph, cmd, frameIndex, overrides, numOverrides);
+    }
 }
 
 void GfxCreateComputePipelines()
@@ -482,7 +491,7 @@ static void GfxRenderScene(VkCommandBuffer &cmd, bool useIndices
         .globalDataAddress = globalDataAddress,
         .renderableDataAddress = GetBufferDeviceAddress(renderableDataBuffer, frameIndex),
         .renderableIndexAddress = GetBufferDeviceAddress(renderableIndexBuffer, frameIndex),
-        .useIndices = useIndices
+        .useIndices = useIndices ? 1u : 0u
     };
     vkCmdPushConstants(cmd, pipeline->layout, VK_SHADER_STAGE_ALL, 0, sizeof(MatGenericPushConstants), &matPushConstants);
 
@@ -665,7 +674,7 @@ void DemoIndirect_MonkeyCubeScene()
     meshLoadInfo.pLods = sphereLods;
     MeshID sphereMesh = LoadMesh(&meshLoadInfo);
 
-    const int monkeysPerAxis = 96;
+    const int monkeysPerAxis = 64;
     const float size = 0.1f;
     for (uint32_t i = 0; i < monkeysPerAxis; ++i)
     {
@@ -760,12 +769,18 @@ void DemoIndirect_Init()
     DemoIndirect_CreateBuffers();
     GfxCreateComputePipelines();
     DemoIndirect_CreateDefaultPipeline();
-    // GfxCreateRenderGraph();
+    GfxCreateRenderGraph();
     GfxCreateIndirectRenderGraph();
     // DemoIndirect_MonkeyCubeScene();
     DemoIndirect_SponzaScene();
 }
-
+void DemoIndirect_ImGui()
+{
+    ImGui::Begin("Indirect Rendering Demo");
+    ImGui::Checkbox("Use Indirect Rendering", &useIndirectRenderGraph);
+    ImGui::End();
+    ImGui::Render();
+}
 void DemoIndirect_Render(VkCommandBuffer cmd)
 {
     uint32_t frameIndex = GfxGetFrameIndex();

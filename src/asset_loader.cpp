@@ -667,15 +667,16 @@ Pipeline LoadGraphicsPipeline(PipelineLoadInfo *pipelineInfo, VkShaderModule sha
     VkPushConstantRange pushConstantRange =
         {
             .stageFlags = VK_SHADER_STAGE_ALL,
-            .size = sizeof(VkDeviceAddress)};
+            .offset = 0,
+            .size = pipelineInfo->pushConstantSize};
 
     VkPipelineLayoutCreateInfo pipelineLayoutInfo =
         {
             .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
             .setLayoutCount = pipelineInfo->numLayouts,
             .pSetLayouts = pipelineInfo->descSetLayouts,
-            .pushConstantRangeCount = 1,
-            .pPushConstantRanges = &pushConstantRange
+            .pushConstantRangeCount = pipelineInfo->pushConstantSize > 0 ? 1u : 0u,
+            .pPushConstantRanges = pipelineInfo->pushConstantSize > 0 ? &pushConstantRange : nullptr
 
     };
     VK_CHECK(vkCreatePipelineLayout(device, &pipelineLayoutInfo, nullptr, &pipeline.layout));
