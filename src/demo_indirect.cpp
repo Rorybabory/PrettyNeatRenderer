@@ -20,6 +20,10 @@ static BufferID renderableDataBuffer;
 static BufferID renderableIndexBuffer;
 static TextureID depthTargetTexture = INVALID_TEXTURE;
 
+static TextureID gBufferAlbedo = INVALID_TEXTURE;
+static TextureID gBufferNormal = INVALID_TEXTURE;
+static TextureID gBufferMaterial = INVALID_TEXTURE;
+
 #ifdef USE_OPENXR
 static BufferID globalDataXRBuffer[2];
 #endif
@@ -54,12 +58,22 @@ struct MatGenericPushConstants
     uint32_t useIndices;
 };
 
+struct GBufferLightingPushConstants
+{
+    VkDeviceAddress globalDataAddress;
+    TextureID gBufferAlbedo;
+    TextureID gBufferNormal;
+    TextureID gBufferMaterial;
+    TextureID gBufferDepth;
+};
+
 static PipelineID pipelineClearIndirectCS;
 static PipelineID pipelineIncrementIndirectCS;
 static PipelineID pipelineMeshOffsetsIndirectCS;
 static PipelineID pipelineIndicesIndirectCS;
 static PipelineID pipelineDefaultScene;
 
+static PipelineID pipelineGBufferLighting;
 
 void GfxRenderPassClearIndirect(VkCommandBuffer cmd, RGRenderPass *pRenderPass)
 {
@@ -129,78 +143,48 @@ static void GfxRenderScene(VkCommandBuffer &cmd, bool useIndices
 #endif
 );
 
-void GfxRenderPassRenderSceneIndirect(VkCommandBuffer cmd, RGRenderPass *pRenderPass)
-{
-#ifdef USE_OPENXR
-    uint32_t xrViewID = GfxGetXRViewID();
-    VkImageView colorView = GfxGetXRCurrentColorImageView();
-    VkImageView depthView = GfxGetXRCurrentDepthImageView();
-    VkExtent2D renderExtent = GfxGetXRViewExtent(xrViewID);
-#else
-    VkImageView colorView = GfxGetCurrentSwapchainImageView();
-    VkImageView depthView = GetTextureViewVK(depthTargetTexture);
-    VkExtent2D renderExtent = GfxGetWindowExtent();
-#endif
-
-    VkRenderingAttachmentInfo colorAttachmentInfo =
-        {
-            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-            .imageView = colorView,
-            .imageLayout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
-            .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
-            .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
-            .clearValue = {.color = {0.0f, 0.5f, 1.0f, 1.0f}}};
-    VkRenderingAttachmentInfo depthAttachmentInfo =
-        {
-            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-            .imageView = depthView,
-            .imageLayout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
-            .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
-            .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
-            .clearValue = {.depthStencil = {1.0f, 0}}};
-
-    VkRenderingInfo renderingInfo =
-        {
-            .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
-            .renderArea =
-                {
-                    .extent = renderExtent},
-            .layerCount = 1,
-            .colorAttachmentCount = 1,
-            .pColorAttachments = &colorAttachmentInfo,
-            .pDepthAttachment = &depthAttachmentInfo};
-    vkCmdBeginRendering(cmd, &renderingInfo);
-
-#ifdef USE_OPENXR
-    GfxRenderScene(cmd, true, xrViewID);
-#else
-    GfxRenderScene(cmd, true);
-    ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), cmd);
-#endif
-    vkCmdEndRendering(cmd);
-}
-
 void GfxRenderPassRenderScene(VkCommandBuffer cmd, RGRenderPass *pRenderPass)
 {
 #ifdef USE_OPENXR
     uint32_t xrViewID = GfxGetXRViewID();
-    VkImageView colorView = GfxGetXRCurrentColorImageView();
     VkImageView depthView = GfxGetXRCurrentDepthImageView();
     VkExtent2D renderExtent = GfxGetXRViewExtent(xrViewID);
 #else
-    VkImageView colorView = GfxGetCurrentSwapchainImageView();
     VkImageView depthView = GetTextureViewVK(depthTargetTexture);
     VkExtent2D renderExtent = GfxGetWindowExtent();
 #endif
+    VkImageView albedoView = GetTextureViewVK(gBufferAlbedo);
+    VkImageView normalView = GetTextureViewVK(gBufferNormal);
+    VkImageView materialView = GetTextureViewVK(gBufferMaterial);
 
-    VkRenderingAttachmentInfo colorAttachmentInfo =
-        {
-            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-            .imageView = colorView,
-            .imageLayout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
-            .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
-            .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
-            .clearValue = {.color = {0.0f, 0.5f, 1.0f, 1.0f}}};
+    VkRenderingAttachmentInfo albedoAttachmentInfo =
+    {
+        .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+        .imageView = albedoView,
+        .imageLayout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
+        .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+        .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+        .clearValue = {.color = {0.0f, 0.5f, 1.0f, 1.0f}}
+    };
+    VkRenderingAttachmentInfo normalAttachmentInfo =
+    {
+        .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+        .imageView = normalView,
+        .imageLayout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
+        .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+        .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+        .clearValue = {.color = {0.0f, 0.0f, 0.0f, 1.0f}}
+    };
+    VkRenderingAttachmentInfo materialAttachmentInfo =
+    {
+        .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+        .imageView = materialView,
+        .imageLayout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
+        .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+        .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+        .clearValue = {.color = {0.0f, 0.0f, 0.0f, 1.0f}}
+    };
+    VkRenderingAttachmentInfo colorAttachments[] = {albedoAttachmentInfo, normalAttachmentInfo, materialAttachmentInfo};
     VkRenderingAttachmentInfo depthAttachmentInfo =
         {
             .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
@@ -214,48 +198,164 @@ void GfxRenderPassRenderScene(VkCommandBuffer cmd, RGRenderPass *pRenderPass)
         {
             .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
             .renderArea =
-                {
-                    .extent = renderExtent},
+            {
+                .extent = renderExtent
+            },
             .layerCount = 1,
-            .colorAttachmentCount = 1,
-            .pColorAttachments = &colorAttachmentInfo,
+            .colorAttachmentCount = 3,
+            .pColorAttachments = colorAttachments,
             .pDepthAttachment = &depthAttachmentInfo};
     vkCmdBeginRendering(cmd, &renderingInfo);
 
 #ifdef USE_OPENXR
-    GfxRenderScene(cmd, false, xrViewID);
+    GfxRenderScene(cmd, useIndirectRenderGraph, xrViewID);
 #else
-    GfxRenderScene(cmd, false);
-    ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), cmd);
+    GfxRenderScene(cmd, useIndirectRenderGraph);
 #endif
     vkCmdEndRendering(cmd);
 
 }
+void GfxRenderPassGBufferLighting(VkCommandBuffer cmd, RGRenderPass *pRenderPass)
+{
+#ifdef USE_OPENXR
+    uint32_t xrViewID = GfxGetXRViewID();
+    VkImageView colorView = GfxGetXRCurrentColorImageView();
+    VkImageView depthView = GfxGetXRCurrentDepthImageView();
+    VkExtent2D renderExtent = GfxGetXRViewExtent(xrViewID);
+#else
+    VkImageView colorView = GfxGetCurrentSwapchainImageView();
+    VkImageView depthView = GetTextureViewVK(depthTargetTexture);
+    VkExtent2D renderExtent = GfxGetWindowExtent();
+#endif
 
+    VkRenderingAttachmentInfo colorAttachmentInfo =
+    {
+        .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+        .imageView = colorView,
+        .imageLayout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
+        .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+        .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+        .clearValue = {.color = {0.0f, 0.5f, 1.0f, 1.0f}}
+    };
+    VkRenderingAttachmentInfo depthAttachmentInfo =
+    {
+        .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+        .imageView = depthView,
+        .imageLayout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
+        .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+        .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+        .clearValue = {.depthStencil = {1.0f, 0}}
+    };
+
+    VkRenderingInfo renderingInfo =
+    {
+        .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+        .renderArea =
+            {
+                .extent = renderExtent},
+        .layerCount = 1,
+        .colorAttachmentCount = 1,
+        .pColorAttachments = &colorAttachmentInfo
+    };
+    vkCmdBeginRendering(cmd, &renderingInfo);
+
+    #ifdef USE_OPENXR
+        VkExtent2D extent = GfxGetXRViewExtent(viewID);
+    #else
+        VkExtent2D extent = GfxGetWindowExtent();
+    #endif
+
+    uint32_t frameIndex = GfxGetFrameIndex();
+    VkDeviceAddress globalDataAddress = GetBufferDeviceAddress(globalDataBuffer, frameIndex);
+    #ifdef USE_OPENXR
+        globalDataAddress = GetBufferDeviceAddress(globalDataXRBuffer[viewID], frameIndex);
+    #endif
+
+    GBufferLightingPushConstants pushConstants = {
+        .globalDataAddress = globalDataAddress,
+        .gBufferAlbedo = gBufferAlbedo,
+        .gBufferNormal = gBufferNormal,
+        .gBufferMaterial = gBufferMaterial,
+        .gBufferDepth = depthTargetTexture
+    };
+
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, GetPipeline(pipelineGBufferLighting)->pipeline);
+    VkDescriptorSet descriptorSetTex = GfxGetDescriptorSetTextures();
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, GetPipeline(pipelineGBufferLighting)->layout, 0, 1, &descriptorSetTex, 0, nullptr);
+    vkCmdPushConstants(cmd, GetPipeline(pipelineGBufferLighting)->layout, VK_SHADER_STAGE_ALL, 0, sizeof(GBufferLightingPushConstants), &pushConstants);
+    vkCmdDraw(cmd, 3, 1, 0, 0);
+
+    #ifndef USE_OPENXR
+        ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), cmd);
+    #endif
+    vkCmdEndRendering(cmd);
+}
 void GfxCreateRenderGraph()
 {
     RGRenderGraph renderGraph = {};
-    // ------------ Render Scene ----------------------------------------------------------------
-    RGRenderPass renderScenePass = {};
-    renderScenePass.name = "Scene Rendering";
+    // ------------ Render G-Buffer ----------------------------------------------------------------
+    RGRenderPass gBufferPass = {};
+    gBufferPass.name = "G-Buffer Rendering";
     
-    renderScenePass.pReadBuffers[0] = {
+    gBufferPass.pReadBuffers[0] = {
         .buffer = renderableDataBuffer,
         .stage = RG_STAGE_VERTEX_SHADER
     };
-    renderScenePass.depthStencilAttachment = {
+    gBufferPass.depthStencilAttachment = {
         .texture = depthTargetTexture,
         .stage = RG_STAGE_DEPTH_STENCIL_ATTACHMENT
     };
-    renderScenePass.pColorAttachments[0] = {
-        .texture = GfxGetSwapchainTexture(0),
+    gBufferPass.pColorAttachments[0] = {
+        .texture = gBufferAlbedo,
         .stage = RG_STAGE_COLOR_ATTACHMENT_OUTPUT
     };
-    renderScenePass.numReadBuffers = 1;
-    renderScenePass.numColorAttachments = 1;
-    renderScenePass.function = GfxRenderPassRenderScene;
-    renderScenePass.numDependencies = 0;
-    RGAddRenderPass(renderGraph, renderScenePass);
+    gBufferPass.pColorAttachments[1] = {
+        .texture = gBufferNormal,
+        .stage = RG_STAGE_COLOR_ATTACHMENT_OUTPUT
+    };
+    gBufferPass.pColorAttachments[2] = {
+        .texture = gBufferMaterial,
+        .stage = RG_STAGE_COLOR_ATTACHMENT_OUTPUT
+    };
+    gBufferPass.numReadBuffers = 1;
+    gBufferPass.numColorAttachments = 3;
+    gBufferPass.function = GfxRenderPassRenderScene;
+    gBufferPass.numDependencies = 0;
+    RGRenderPassID gBufferPassID = RGAddRenderPass(renderGraph, gBufferPass);
+
+    // ----------- G-Buffer Lighting --------------------------------------------------------------
+    RGRenderPass gBufferLightingPass = {};
+    gBufferLightingPass.name = "G-Buffer Lighting";
+    gBufferLightingPass.pTextureReads[0] = 
+    {
+        .texture = gBufferAlbedo,
+        .stage = RG_STAGE_FRAGMENT_SHADER
+    };
+    gBufferLightingPass.pTextureReads[1] = 
+    {
+        .texture = gBufferNormal,
+        .stage = RG_STAGE_FRAGMENT_SHADER
+    };
+    gBufferLightingPass.pTextureReads[2] = 
+    {
+        .texture = gBufferMaterial,
+        .stage = RG_STAGE_FRAGMENT_SHADER
+    };
+    gBufferLightingPass.pTextureReads[3] = 
+    {
+        .texture = depthTargetTexture,
+        .stage = RG_STAGE_FRAGMENT_SHADER
+    };
+    gBufferLightingPass.numColorAttachments = 1;
+    gBufferLightingPass.pColorAttachments[0] = {
+        .texture = GfxGetSwapchainTexture(0),
+        .stage = RG_STAGE_COLOR_ATTACHMENT_OUTPUT,
+    };
+    gBufferLightingPass.numTextureReads = 4;
+    gBufferLightingPass.numDependencies = 1;
+    gBufferLightingPass.pDependencies[0] = gBufferPassID;
+    gBufferLightingPass.function = GfxRenderPassGBufferLighting;
+    RGAddRenderPass(renderGraph, gBufferLightingPass);
 
     RGCompileRenderGraph(renderGraph, compiledBaseRenderGraph);
 
@@ -364,35 +464,78 @@ void GfxCreateIndirectRenderGraph()
     renderableIndicesPass.function = GfxRenderPassRenderableIndices;
     RGRenderPassID renderableIndicesID = RGAddRenderPass(renderGraph, renderableIndicesPass);
 
-    // ------------ Render Scene ----------------------------------------------------------------
-    RGRenderPass renderScenePass = {};
-    renderScenePass.name = "Scene Rendering";
-    renderScenePass.pReadBuffers[0] = {
+    // ------------ Render G-Buffer ----------------------------------------------------------------
+    RGRenderPass gBufferPass = {};
+    gBufferPass.name = "Scene Rendering";
+    gBufferPass.pReadBuffers[0] = {
         .buffer = indirectDataBuffer,
         .stage = RG_STAGE_DRAW_INDIRECT
     };
-    renderScenePass.pReadBuffers[1] = {
+    gBufferPass.pReadBuffers[1] = {
         .buffer = renderableDataBuffer,
         .stage = RG_STAGE_VERTEX_SHADER
     };
-    renderScenePass.pReadBuffers[2] = {
+    gBufferPass.pReadBuffers[2] = {
         .buffer = renderableIndexBuffer,
         .stage = RG_STAGE_VERTEX_SHADER
     };
-    renderScenePass.depthStencilAttachment = {
+    gBufferPass.depthStencilAttachment = {
         .texture = depthTargetTexture,
         .stage = RG_STAGE_DEPTH_STENCIL_ATTACHMENT
     };
-    renderScenePass.pColorAttachments[0] = {
-        .texture = GfxGetSwapchainTexture(0),
+    gBufferPass.pColorAttachments[0] = {
+        .texture = gBufferAlbedo,
         .stage = RG_STAGE_COLOR_ATTACHMENT_OUTPUT
     };
-    renderScenePass.numReadBuffers = 3;
-    renderScenePass.numColorAttachments = 1;
-    renderScenePass.function = GfxRenderPassRenderSceneIndirect;
-    renderScenePass.numDependencies = 1;
-    renderScenePass.pDependencies[0] = renderableIndicesID;
-    RGAddRenderPass(renderGraph, renderScenePass);
+    gBufferPass.pColorAttachments[1] = {
+        .texture = gBufferNormal,
+        .stage = RG_STAGE_COLOR_ATTACHMENT_OUTPUT
+    };
+    gBufferPass.pColorAttachments[2] = {
+        .texture = gBufferMaterial,
+        .stage = RG_STAGE_COLOR_ATTACHMENT_OUTPUT
+    };
+
+    gBufferPass.numReadBuffers = 3;
+    gBufferPass.numColorAttachments = 3;
+    gBufferPass.function = GfxRenderPassRenderScene;
+    gBufferPass.numDependencies = 1;
+    gBufferPass.pDependencies[0] = renderableIndicesID;
+    RGRenderPassID gBufferPassID = RGAddRenderPass(renderGraph, gBufferPass);
+
+    // ----------- G-Buffer Lighting --------------------------------------------------------------
+    RGRenderPass gBufferLightingPass = {};
+    gBufferLightingPass.name = "G-Buffer Lighting";
+    gBufferLightingPass.pTextureReads[0] = 
+    {
+        .texture = gBufferAlbedo,
+        .stage = RG_STAGE_FRAGMENT_SHADER
+    };
+    gBufferLightingPass.pTextureReads[1] = 
+    {
+        .texture = gBufferNormal,
+        .stage = RG_STAGE_FRAGMENT_SHADER
+    };
+    gBufferLightingPass.pTextureReads[2] = 
+    {
+        .texture = gBufferMaterial,
+        .stage = RG_STAGE_FRAGMENT_SHADER
+    };
+    gBufferLightingPass.pTextureReads[3] = 
+    {
+        .texture = depthTargetTexture,
+        .stage = RG_STAGE_FRAGMENT_SHADER
+    };
+    gBufferLightingPass.numColorAttachments = 1;
+    gBufferLightingPass.pColorAttachments[0] = {
+        .texture = GfxGetSwapchainTexture(0),
+        .stage = RG_STAGE_COLOR_ATTACHMENT_OUTPUT,
+    };
+    gBufferLightingPass.numTextureReads = 4;
+    gBufferLightingPass.numDependencies = 1;
+    gBufferLightingPass.pDependencies[0] = gBufferPassID;
+    gBufferLightingPass.function = GfxRenderPassGBufferLighting;
+    RGAddRenderPass(renderGraph, gBufferLightingPass);
 
     RGCompileRenderGraph(renderGraph, compiledIndirectRenderGraph);
 
@@ -674,7 +817,7 @@ void DemoIndirect_MonkeyCubeScene()
     meshLoadInfo.pLods = sphereLods;
     MeshID sphereMesh = LoadMesh(&meshLoadInfo);
 
-    const int monkeysPerAxis = 64;
+    const int monkeysPerAxis = 96;
     const float size = 0.1f;
     for (uint32_t i = 0; i < monkeysPerAxis; ++i)
     {
@@ -726,15 +869,29 @@ static void DemoIndirect_CreateDefaultPipeline()
             GfxGetDescriptorSetLayoutTextures(),
         };
 
+    // Must match the G-Buffer formats in DemoIndirect_CreateGBuffer
+    VkFormat gBufferFormats[] = {VK_FORMAT_B8G8R8A8_SRGB, VK_FORMAT_R16G16_SFLOAT, VK_FORMAT_R8G8B8A8_UNORM};
     PipelineLoadInfo pipelineInfo =
         {
             .shaderFile = "shaders/matGeneric.spv",
             .descSetLayouts = layouts,
             .numLayouts = 1,
             .flags = PIPELINE_FLAG_GRAPHICS,
-            .pushConstantSize = sizeof(MatGenericPushConstants)
+            .pushConstantSize = sizeof(MatGenericPushConstants),
+            .colorAttachmentFormats = gBufferFormats,
+            .numColorAttachments = 3
         };
     pipelineDefaultScene = LoadPipeline(&pipelineInfo);
+
+    pipelineInfo =
+    {
+        .shaderFile = "shaders/gBufferLighting.spv",
+        .descSetLayouts = layouts,
+        .numLayouts = 1,
+        .flags = PIPELINE_FLAG_GRAPHICS,
+        .pushConstantSize = sizeof(GBufferLightingPushConstants)
+    };
+    pipelineGBufferLighting = LoadPipeline(&pipelineInfo);
 }
 
 static void DemoIndirect_CreateDepthTarget(uint32_t width, uint32_t height)
@@ -756,15 +913,40 @@ static void DemoIndirect_CreateDepthTarget(uint32_t width, uint32_t height)
         RecreateRenderTarget(depthTargetTexture, &depthRenderTargetInfo);
     }
 }
+void DemoIndirect_CreateGBuffer(uint32_t width, uint32_t height)
+{
+    RenderTargetCreateInfo gBufferRenderTargetInfo =
+    {
+        .name = "G-Buffer Albedo",
+        .width = width,
+        .height = height,
+        .format = VK_FORMAT_B8G8R8A8_SRGB,
+        .isDepth = false
+    };
+    if (gBufferAlbedo == INVALID_TEXTURE) gBufferAlbedo = CreateRenderTarget(&gBufferRenderTargetInfo);
+    else RecreateRenderTarget(gBufferAlbedo, &gBufferRenderTargetInfo);
+
+    gBufferRenderTargetInfo.name = "G-Buffer Normal";
+    gBufferRenderTargetInfo.format = VK_FORMAT_R16G16_SFLOAT;
+    if (gBufferNormal == INVALID_TEXTURE) gBufferNormal = CreateRenderTarget(&gBufferRenderTargetInfo);
+    else RecreateRenderTarget(gBufferNormal, &gBufferRenderTargetInfo);
+
+    gBufferRenderTargetInfo.name = "G-Buffer Material";
+    gBufferRenderTargetInfo.format = VK_FORMAT_R8G8B8A8_UNORM;
+    if (gBufferMaterial == INVALID_TEXTURE) gBufferMaterial = CreateRenderTarget(&gBufferRenderTargetInfo);
+    else RecreateRenderTarget(gBufferMaterial, &gBufferRenderTargetInfo);
+}
 
 void DemoIndirect_OnResize(uint32_t width, uint32_t height)
 {
     DemoIndirect_CreateDepthTarget(width, height);
+    DemoIndirect_CreateGBuffer(width, height);
 }
 
 void DemoIndirect_Init()
 {
     VkExtent2D extent = GfxGetWindowExtent();
+    DemoIndirect_CreateGBuffer(extent.width, extent.height);
     DemoIndirect_CreateDepthTarget(extent.width, extent.height);
     DemoIndirect_CreateBuffers();
     GfxCreateComputePipelines();
@@ -777,6 +959,7 @@ void DemoIndirect_Init()
 void DemoIndirect_ImGui()
 {
     ImGui::Begin("Indirect Rendering Demo");
+    ImGui::Text("GPU Frame Time: %.3f ms", GfxGetGPUFrameTimeMs());
     ImGui::Checkbox("Use Indirect Rendering", &useIndirectRenderGraph);
     ImGui::End();
     ImGui::Render();

@@ -1,6 +1,8 @@
 
 module Common;
 
+public typedef uint16_t TextureID;
+
 // Basically just VkDrawIndexedIndirectCommand
 public struct Mesh
 {
@@ -34,6 +36,7 @@ public struct GlobalData
 {
     public float4x4 projection;
     public float4x4 view;
+    public float4x4 invProj;
     public float4 lightPos;
     public float4 frustumPlanes[6];
     public float4 cameraPos;
@@ -75,4 +78,36 @@ public bool isInsideFrustum(GlobalData * pGlobalData, float4 transformRow0, floa
     }
 
     return true;
+}
+
+float2 signNotZero(float2 v)
+{
+    return float2((v.x >= 0.0f) ? 1.0f : -1.0f, (v.y >= 0.0f) ? 1.0f : -1.0f);
+}
+
+//Octahedral Encoding and Decoding Functions are from Mastering Graphics Programming With Vulkan by Marco Castorina and Gabriel Sassone, adapted from code written by Inigo Quilez
+public float2 OctahedralEncode(float3 normal)
+{
+    float2 p = normal.xy * (1.0f / (abs(normal.x) + abs(normal.y) + abs(normal.z)));
+
+    return (normal.z < 0.0f) ? ((1.0f - abs(p.yx)) * signNotZero(p)) : p;
+}
+
+public float3 OctahedralDecode(float2 f)
+{
+    float3 n = float3(f.x, f.y, 1.0f - abs(f.x) - abs(f.y));
+    float t = max(-n.z, 0.0f);
+    n.x += n.x >= 0.0f ? -t : t;
+    n.y += n.y >= 0.0f ? -t : t;
+    return normalize(n);
+}
+
+public float3 ReconstructViewPosition(float2 uv, float depth, float4x4 invProj)
+{
+    float2 ndcXY = uv * 2.0 - 1.0;
+    float4 clipPos = float4(ndcXY, depth, 1.0);
+
+    float4 viewPos = mul(invProj, clipPos);
+
+    return viewPos.xyz / viewPos.w;
 }

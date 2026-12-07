@@ -344,8 +344,10 @@ Texture CreateRenderTargetHelper(RenderTargetCreateInfo *createInfo)
         .arrayLayers = 1,
         .samples = VK_SAMPLE_COUNT_1_BIT,
         .tiling = VK_IMAGE_TILING_OPTIMAL,
-        .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
-        .initialLayout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL
+        .usage = static_cast<VkImageUsageFlags>(
+            VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+            (createInfo->isDepth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)),
+        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED
     };
     VmaAllocationCreateInfo allocCreateInfo =
     {
@@ -752,19 +754,30 @@ Pipeline LoadGraphicsPipeline(PipelineLoadInfo *pipelineInfo, VkShaderModule sha
             .depthTestEnable = VK_TRUE,
             .depthWriteEnable = VK_TRUE,
             .depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL};
-    VkFormat colorAttachmentFormat = VK_FORMAT_B8G8R8A8_SRGB;
+    VkFormat defaultColorFormat = VK_FORMAT_B8G8R8A8_SRGB;
+    const VkFormat *colorFormats = &defaultColorFormat;
+    uint32_t numColorAttachments = 1;
+    if (pipelineInfo->numColorAttachments > 0)
+    {
+        colorFormats = pipelineInfo->colorAttachmentFormats;
+        numColorAttachments = pipelineInfo->numColorAttachments;
+    }
     VkPipelineRenderingCreateInfo renderingCreateInfo =
         {
             .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
-            .colorAttachmentCount = 1,
-            .pColorAttachmentFormats = &colorAttachmentFormat,
+            .colorAttachmentCount = numColorAttachments,
+            .pColorAttachmentFormats = colorFormats,
             .depthAttachmentFormat = GfxGetDepthFormat()};
-    VkPipelineColorBlendAttachmentState blendAttachment{
-        .colorWriteMask = 0xF};
+    // One blend state per color attachment
+    VkPipelineColorBlendAttachmentState blendAttachments[8];
+    for (uint32_t i = 0; i < numColorAttachments; ++i)
+    {
+        blendAttachments[i] = {.colorWriteMask = 0xF};
+    }
     VkPipelineColorBlendStateCreateInfo colorBlendState{
         .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
-        .attachmentCount = 1,
-        .pAttachments = &blendAttachment};
+        .attachmentCount = numColorAttachments,
+        .pAttachments = blendAttachments};
     VkPipelineRasterizationStateCreateInfo rasterizationState{
         .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
         .cullMode = VK_CULL_MODE_BACK_BIT,

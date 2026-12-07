@@ -102,6 +102,12 @@ VkFence fences[FRAMES_IN_FLIGHT];
 uint32_t frameIndex = 0;
 uint32_t imageIndex = 0;
 
+VkQueryPool timestampQueryPool = VK_NULL_HANDLE;
+float timestampPeriod = 0.0f;
+bool timestampsSupported = false;
+bool timestampQueryWritten[FRAMES_IN_FLIGHT] = {};
+float gpuFrameTimeMs = 0.0f;
+
 // Render Graphs
 
 struct PushConstants
@@ -779,6 +785,22 @@ int GfxRenderXR()
     VK_CHECK(vkResetCommandBuffer(cmd, 0));
     VK_CHECK(vkBeginCommandBuffer(cmd, &beginInfo));
 
+    if (timestampsSupported)
+    {
+        if (timestampQueryWritten[frameIndex])
+        {
+            uint64_t timestamps[2] = {};
+            if (vkGetQueryPoolResults(device, timestampQueryPool, frameIndex * 2, 2,
+                    sizeof(timestamps), timestamps, sizeof(uint64_t),
+                    VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS)
+            {
+                gpuFrameTimeMs = (float)((double)(timestamps[1] - timestamps[0]) * (double)timestampPeriod / 1e6);
+            }
+        }
+        vkCmdResetQueryPool(cmd, timestampQueryPool, frameIndex * 2, 2);
+        vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, timestampQueryPool, frameIndex * 2 + 0);
+    }
+
     for (uint32_t i = 0; i < viewCount; i++) 
     {
         xrViewID = i;
@@ -869,6 +891,12 @@ int GfxRenderXR()
         vkCmdPipelineBarrier2(cmd, &barrierPresentDependencyInfo);
     }
 
+    if (timestampsSupported)
+    {
+        vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, timestampQueryPool, frameIndex * 2 + 1);
+        timestampQueryWritten[frameIndex] = true;
+    }
+
     VK_CHECK(vkEndCommandBuffer(cmd));
     VkSubmitInfo submitInfo{
         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
@@ -943,7 +971,7 @@ void GfxSetCameraDataXR(XrView * view, uint32_t index, bool updateFrustum)
     globalData.proj = proj;
     globalData.view = glm::inverse(cameraToWorld);
     globalData.cameraPos = glm::vec4(position.x, position.y, position.z, 1.0f);
-
+    globalData.invProj = glm::inverse(globalData.proj);
     // Calculate frustum planes
     glm::mat4 vpt = glm::transpose(globalData.proj * globalData.view);
     if (updateFrustum)
@@ -1021,6 +1049,7 @@ void GfxSelectDevice()
 #endif
     };
     vkGetPhysicalDeviceProperties2(physicalDevice, &deviceProperties);
+    timestampPeriod = deviceProperties.properties.limits.timestampPeriod;
     spdlog::info("Selected device: {}", deviceProperties.properties.deviceName);
 }
 
@@ -1037,6 +1066,7 @@ void GfxCreateDevice()
             glfwGetPhysicalDevicePresentationSupport(instance, physicalDevice, i))
         {
             queueFamily = i;
+            timestampsSupported = (queueFamilies[i].timestampValidBits > 0) && (timestampPeriod > 0.0f);
             break;
         }
     }
@@ -1076,6 +1106,7 @@ void GfxCreateDevice()
         .pNext = NULL, // End of the chain
         .storageBuffer16BitAccess = true,
         .uniformAndStorageBuffer16BitAccess = true,
+        .storagePushConstant16 = true,
     };
     VkPhysicalDeviceVulkan12Features enabledVk12Features = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
@@ -1660,6 +1691,7 @@ void GfxSetCameraData(glm::mat4 &cameraView, glm::vec3 cameraPos, float fov, flo
     globalData.proj = glm::perspective(glm::radians(fov), GfxGetAspectRatio(), nearPlane, farPlane);
     globalData.proj[1][1] *= -1;
     globalData.view = cameraView;
+    globalData.invProj = glm::inverse(globalData.proj);
     globalData.cameraPos = glm::vec4(cameraPos.x, cameraPos.y, cameraPos.z, 1.0f);
 
     // Calculate frustum planes
@@ -1711,6 +1743,20 @@ void GfxCreateImGui()
     #endif
 }
 
+void GfxCreateTimestampQueryPool()
+{
+    if (!timestampsSupported)
+    {
+        return;
+    }
+    VkQueryPoolCreateInfo queryPoolInfo =
+        {
+            .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+            .queryType = VK_QUERY_TYPE_TIMESTAMP,
+            .queryCount = 2 * FRAMES_IN_FLIGHT};
+    VK_CHECK(vkCreateQueryPool(device, &queryPoolInfo, nullptr, &timestampQueryPool));
+}
+
 void GfxInit()
 {
     GfxCreateWindow();
@@ -1732,6 +1778,7 @@ void GfxInit()
     GfxCreateSwapchain();
     GfxCreateSyncObjects();
     GfxCreateCommandBuffer();
+    GfxCreateTimestampQueryPool();
     AssetLoaderInit();
     GfxCreateImGui();
 #ifdef DESCRIPTOR_HEAP_EXPERIMENTS
@@ -1820,6 +1867,16 @@ int GfxRender()
     #ifdef USE_OPENXR
         return GfxRenderXR();
     #endif
+    if (timestampsSupported && timestampQueryWritten[frameIndex])
+    {
+        uint64_t timestamps[2] = {};
+        if (vkGetQueryPoolResults(device, timestampQueryPool, frameIndex * 2, 2,
+                sizeof(timestamps), timestamps, sizeof(uint64_t),
+                VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS)
+        {
+            gpuFrameTimeMs = (float)((double)(timestamps[1] - timestamps[0]) * (double)timestampPeriod / 1e6);
+        }
+    }
     vkAcquireNextImageKHR(device, swapchain, UINT64_MAX, imageAcquiredSemaphores[frameIndex], VK_NULL_HANDLE, &imageIndex);
     VkCommandBuffer cmd = commandBuffers[frameIndex];
     VkCommandBufferBeginInfo beginInfo =
@@ -1828,7 +1885,19 @@ int GfxRender()
             .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     VK_CHECK(vkBeginCommandBuffer(cmd, &beginInfo));
 
+    if (timestampsSupported)
+    {
+        vkCmdResetQueryPool(cmd, timestampQueryPool, frameIndex * 2, 2);
+        vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, timestampQueryPool, frameIndex * 2 + 0);
+    }
+
     DemoIndirect_Render(cmd);
+
+    if (timestampsSupported)
+    {
+        vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, timestampQueryPool, frameIndex * 2 + 1);
+        timestampQueryWritten[frameIndex] = true;
+    }
 
     VkImageMemoryBarrier2 barrierPresent{
         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
@@ -1911,6 +1980,10 @@ void GfxDestroy()
 
     vkFreeDescriptorSets(device, descriptorPool, 1, &descriptorSetTex);
     vkDestroyDescriptorPool(device, descriptorPool, nullptr);
+    if (timestampQueryPool != VK_NULL_HANDLE)
+    {
+        vkDestroyQueryPool(device, timestampQueryPool, nullptr);
+    }
     vkDestroyCommandPool(device, commandPool, nullptr);
 
     char *statsString;
@@ -2026,6 +2099,11 @@ TextureID GfxGetSwapchainTexture(uint32_t index)
 VkExtent2D GfxGetWindowExtent()
 {
     return {windowWidth, windowHeight};
+}
+
+float GfxGetGPUFrameTimeMs()
+{
+    return gpuFrameTimeMs;
 }
 
 #ifdef USE_OPENXR

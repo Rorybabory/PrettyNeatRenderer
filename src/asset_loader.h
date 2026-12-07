@@ -67,6 +67,9 @@ struct PipelineLoadInfo
     uint32_t numLayouts;
     PipelineFlags flags;
     uint32_t pushConstantSize;
+    // Graphics only. If numColorAttachments is 0, a single swapchain-format attachment is used.
+    const VkFormat *colorAttachmentFormats;
+    uint32_t numColorAttachments;
 };
 
 PipelineID LoadPipeline(PipelineLoadInfo *pipelineInfo);

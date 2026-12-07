@@ -69,6 +69,7 @@ VkImageView GfxGetCurrentSwapchainImageView();
 TextureID GfxGetCurrentSwapchainTexture();
 TextureID GfxGetSwapchainTexture(uint32_t index);
 VkExtent2D GfxGetWindowExtent();
+float GfxGetGPUFrameTimeMs();
 
 VkCommandPool GfxGetCommandPool();
 

@@ -32,8 +32,12 @@ struct MatGenericPushConstants
     bool useIndices;
 };
 
+[vk::push_constant]
+MatGenericPushConstants pushConstants;
+
+
 [shader("vertex")]
-VSOutput main(VSInput input, uniform MatGenericPushConstants pushConstants, uint instanceIndex: SV_VulkanInstanceID)
+VSOutput main(VSInput input, uint instanceIndex: SV_VulkanInstanceID)
 {
     VSOutput output;
     RenderableData renderData;
@@ -66,19 +70,19 @@ VSOutput main(VSInput input, uniform MatGenericPushConstants pushConstants, uint
     return output;
 }
 
+struct GBufferOutput {
+    float4 color : SV_Target0;
+    float2 normal : SV_Target1;
+    float4 material : SV_Target2;
+};
+
 [shader("fragment")]
-float4 main(VSOutput input)
+GBufferOutput main(VSOutput input)
 {
-    // Phong lighting
-    float3 N = normalize(input.Normal);
-    float3 L = normalize(input.LightVec);
-    float3 V = normalize(input.ViewVec);
-    float3 R = reflect(-L, N);
-    float3 diffuse = max(dot(N, L), 0.0025);
-    float3 specular = pow(max(dot(R, V), 0.0), 16.0) * 0.75;
-    float3 ambient = float3(0.2f, 0.2f, 0.2f);
-    // Sample from texture
-    float3 color = g_textures[input.baseTextureID].Sample(input.UV).rgb * input.Factor;
+    GBufferOutput output;
+    output.color = float4(g_textures[input.baseTextureID].Sample(input.UV).rgb * input.Factor, 1.0f);
+    output.normal = OctahedralEncode(normalize(input.Normal));
+    output.material = float4(0.0f, 0.0f, 0.0f, 0.0f);
     if (input.alphaTextureID != 0)
     {
         float alpha = g_textures[input.alphaTextureID].Sample(input.UV).r;
@@ -87,6 +91,5 @@ float4 main(VSOutput input)
             discard;
         }
     }
-    
-    return float4((diffuse + specular + ambient) * color.rgb, 1.0);
+    return output;
 }
