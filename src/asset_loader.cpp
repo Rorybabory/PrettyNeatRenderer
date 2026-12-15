@@ -152,6 +152,7 @@ MeshID LoadMeshHelper(aiMesh *assimpMesh, MeshLoadInfo * loadInfo)
 
     bool hasNormals = assimpMesh->HasNormals();
     bool hasUVs = assimpMesh->HasTextureCoords(0);
+    bool hasTangents = assimpMesh->HasTangentsAndBitangents();
     for (uint32_t i = 0; i < assimpMesh->mNumVertices; ++i)
     {
         cpuScratchVertices[i].mPos = {assimpMesh->mVertices[i].x, assimpMesh->mVertices[i].y, assimpMesh->mVertices[i].z};
@@ -161,7 +162,18 @@ MeshID LoadMeshHelper(aiMesh *assimpMesh, MeshLoadInfo * loadInfo)
         cpuScratchVertices[i].mUv = hasUVs
             ? glm::vec2{assimpMesh->mTextureCoords[0][i].x, assimpMesh->mTextureCoords[0][i].y}
             : glm::vec2{0.0f, 0.0f};
-
+        if (hasTangents)
+        {
+            glm::vec3 t = {assimpMesh->mTangents[i].x,   assimpMesh->mTangents[i].y,   assimpMesh->mTangents[i].z};
+            glm::vec3 b = {assimpMesh->mBitangents[i].x, assimpMesh->mBitangents[i].y, assimpMesh->mBitangents[i].z};
+            t = glm::normalize(t - cpuScratchVertices[i].mNormal * glm::dot(cpuScratchVertices[i].mNormal, t));
+            float w = glm::dot(glm::cross(cpuScratchVertices[i].mNormal, t), b) < 0.0f ? -1.0f : 1.0f;
+            cpuScratchVertices[i].mTangent = glm::vec4(t, w);
+        }
+        else
+        {
+            cpuScratchVertices[i].mTangent = glm::vec4(1.0f, 0.0f, 0.0f, 1.0f);
+        }
         mesh.bbMin = glm::min(cpuScratchVertices[i].mPos, mesh.bbMin);
         mesh.bbMax = glm::max(cpuScratchVertices[i].mPos, mesh.bbMax);
     }
@@ -266,6 +278,18 @@ MeshID LoadMesh(MeshLoadInfo *loadInfo)
     aiReleaseImport(scene);
     return mesh;
 }
+
+void BuildTexturePath(char *out, size_t outSize,
+                             const char *texturePath, const char *rawPath)
+{
+    const char *base = rawPath;
+    for (const char *p = rawPath; *p; ++p)
+        if (*p == '/' || *p == '\\') base = p + 1;
+    const char *dot = strrchr(base, '.');
+    int baseLen = dot ? (int)(dot - base) : (int)strlen(base);
+    snprintf(out, outSize, "%s%.*s.ktx2", texturePath, baseLen, base);
+}
+
 void LoadMeshList(MeshLoadInfo *loadInfo, MeshList * list)
 {
     const aiScene *scene = aiImportFile(loadInfo->filename,
@@ -295,33 +319,49 @@ void LoadMeshList(MeshLoadInfo *loadInfo, MeshList * list)
         {
             aiMaterial * material = scene->mMaterials[assimpMesh->mMaterialIndex];
             aiString path;
+            char fullPath[512];
             const char * path_cstr = path.C_Str();
-            TextureLoadInfo loadInfo{};
-            if (material->GetTexture(aiTextureType_DIFFUSE, 0, &path) == aiReturn_SUCCESS)
+            TextureLoadInfo texLoadInfo{};
+            if (material->GetTexture(aiTextureType_BASE_COLOR, 0, &path) == aiReturn_SUCCESS)
             {
-                loadInfo = {.filename = path_cstr};
-                TextureID tex = LoadTexture(&loadInfo);
+                BuildTexturePath(fullPath, sizeof(fullPath), loadInfo->texturePath, path_cstr);
+                texLoadInfo = {.filename = fullPath};
+                
+                TextureID tex = LoadTexture(&texLoadInfo);
                 list->textures[4 * i + 0] = tex;
             }else {
                 list->textures[4 * i + 0] = 0;
             }
-            if (material->GetTexture(aiTextureType_HEIGHT, 0, &path) == aiReturn_SUCCESS)
+            if (material->GetTexture(aiTextureType_NORMALS, 0, &path) == aiReturn_SUCCESS)
             {
-                loadInfo = {.filename = path_cstr};
-                TextureID tex = LoadTexture(&loadInfo);
+                BuildTexturePath(fullPath, sizeof(fullPath), loadInfo->texturePath, path_cstr);
+                texLoadInfo = {.filename = fullPath};
+
+                TextureID tex = LoadTexture(&texLoadInfo);
                 list->textures[4 * i + 1] = tex;
             }else {
                 list->textures[4 * i + 1] = 0;
             }
-            if (material->GetTexture(aiTextureType_OPACITY, 0, &path) == aiReturn_SUCCESS)
+            if (material->GetTexture(aiTextureType_GLTF_METALLIC_ROUGHNESS, 0, &path) == aiReturn_SUCCESS)
             {
-                loadInfo = {.filename = path_cstr};
-                TextureID tex = LoadTexture(&loadInfo);
+                BuildTexturePath(fullPath, sizeof(fullPath), loadInfo->texturePath, path_cstr);
+                texLoadInfo = {.filename = fullPath};
+
+                TextureID tex = LoadTexture(&texLoadInfo);
                 list->textures[4 * i + 2] = tex;
             }else {
                 list->textures[4 * i + 2] = 0;
             }
+            if (material->GetTexture(aiTextureType_LIGHTMAP, 0, &path) == aiReturn_SUCCESS)
+            {
+                BuildTexturePath(fullPath, sizeof(fullPath), loadInfo->texturePath, path_cstr);
+                texLoadInfo = {.filename = fullPath};
 
+                TextureID tex = LoadTexture(&texLoadInfo);
+                list->textures[4 * i + 3] = tex;
+            }else {
+                list->textures[4 * i + 3] = 0;
+            }
         }
     }
     aiReleaseImport(scene);
@@ -445,22 +485,28 @@ TextureID LoadTexture(TextureLoadInfo *loadInfo)
         return INVALID_TEXTURE;
     }
 
+    bool isCubemap = ktxTexture->isCubemap;
+    uint32_t totalLayers = ktxTexture->numLayers * ktxTexture->numFaces;
+
     // Create Image
     VkImageCreateInfo texImgInfo =
-        {
-            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-            .imageType = VK_IMAGE_TYPE_2D,
-            .format = ktxTexture_GetVkFormat(ktxTexture),
-            .extent = {.width = ktxTexture->baseWidth, .height = ktxTexture->baseHeight, .depth = 1},
-            .mipLevels = ktxTexture->numLevels,
-            .arrayLayers = 1,
-            .samples = VK_SAMPLE_COUNT_1_BIT,
-            .tiling = VK_IMAGE_TILING_OPTIMAL,
-            .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
-            .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
+    {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .flags = isCubemap ? (VkImageCreateFlags)VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0,
+        .imageType = VK_IMAGE_TYPE_2D,
+        .format = ktxTexture_GetVkFormat(ktxTexture),
+        .extent = {.width = ktxTexture->baseWidth, .height = ktxTexture->baseHeight, .depth = 1},
+        .mipLevels = ktxTexture->numLevels,
+        .arrayLayers = totalLayers,
+        .samples = VK_SAMPLE_COUNT_1_BIT,
+        .tiling = VK_IMAGE_TILING_OPTIMAL,
+        .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED
+    };
     VmaAllocationCreateInfo allocCreateInfo =
-        {
-            .usage = VMA_MEMORY_USAGE_AUTO};
+    {
+        .usage = VMA_MEMORY_USAGE_AUTO
+    };
     VK_CHECK(vmaCreateImage(allocator, &texImgInfo, &allocCreateInfo, &texture.image, &texture.allocation, nullptr));
     vmaSetAllocationName(allocator, texture.allocation, loadInfo->filename);
 
@@ -496,51 +542,64 @@ TextureID LoadTexture(TextureLoadInfo *loadInfo)
             .subresourceRange = {
                 .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
                 .levelCount = ktxTexture->numLevels,
-                .layerCount = 1}};
+                .layerCount = totalLayers}};
     VkDependencyInfo barrierTexInfo = {
         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
         .imageMemoryBarrierCount = 1,
         .pImageMemoryBarriers = &barrierTexImage};
     vkCmdPipelineBarrier2(cbOneTime, &barrierTexInfo);
-    VkBufferImageCopy *copyRegions = (VkBufferImageCopy *)malloc(sizeof(VkBufferImageCopy) * ktxTexture->numLevels);
+    uint32_t regionCount = ktxTexture->numLevels * totalLayers;
+    VkBufferImageCopy *copyRegions = (VkBufferImageCopy *)malloc(sizeof(VkBufferImageCopy) * regionCount);
+    uint32_t regionIdx = 0;
 
-    for (uint32_t i = 0; i < ktxTexture->numLevels; ++i)
+    for (uint32_t level = 0; level < ktxTexture->numLevels; ++level)
     {
-        ktx_size_t mipOffset = 0;
-        ktxTexture_GetImageOffset(ktxTexture, i, 0, 0, &mipOffset);
-        copyRegions[i] = {
-            .bufferOffset = mipOffset,
-            .imageSubresource = {
-                .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-                .mipLevel = i,
-                .layerCount = 1},
-            .imageExtent = {
-                .width = std::max(1u, ktxTexture->baseWidth >> i),
-                .height = std::max(1u, ktxTexture->baseHeight >> i),
-                .depth = 1}};
+        for (uint32_t layer = 0; layer < ktxTexture->numLayers; ++layer)
+        {
+            for (uint32_t face = 0; face < ktxTexture->numFaces; ++face)
+            {
+                ktx_size_t mipOffset = 0;
+                ktxTexture_GetImageOffset(ktxTexture, level, layer, face, &mipOffset);
+                copyRegions[regionIdx++] = {
+                    .bufferOffset = mipOffset,
+                    .imageSubresource = {
+                        .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                        .mipLevel = level,
+                        .baseArrayLayer = layer * ktxTexture->numFaces + face,
+                        .layerCount = 1},
+                    .imageExtent = {
+                        .width = std::max(1u, ktxTexture->baseWidth >> level),
+                        .height = std::max(1u, ktxTexture->baseHeight >> level),
+                        .depth = 1
+                    }
+                };
+            }
+        }
     }
     vkCmdCopyBufferToImage(
         cbOneTime,
         GetBufferVK(scratchBuffer),
         texture.image,
         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-        static_cast<uint32_t>(ktxTexture->numLevels),
+        regionCount,
         copyRegions);
 
     VkImageMemoryBarrier2 barrierTexRead =
-        {
-            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-            .srcStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT,
-            .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-            .dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-            .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
-            .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-            .newLayout = VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL,
-            .image = texture.image,
-            .subresourceRange = {
-                .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-                .levelCount = ktxTexture->numLevels,
-                .layerCount = 1}};
+    {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+        .srcStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT,
+        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+        .dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+        .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+        .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        .newLayout = VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL,
+        .image = texture.image,
+        .subresourceRange = {
+            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+            .levelCount = ktxTexture->numLevels,
+            .layerCount = totalLayers
+        }
+    };
     barrierTexInfo.pImageMemoryBarriers = &barrierTexRead;
     vkCmdPipelineBarrier2(cbOneTime, &barrierTexInfo);
     VK_CHECK(vkEndCommandBuffer(cbOneTime));
@@ -554,35 +613,43 @@ TextureID LoadTexture(TextureLoadInfo *loadInfo)
     free(copyRegions);
     vkFreeCommandBuffers(device, commandPool, 1, &cbOneTime);
 
+    VkSamplerAddressMode addressMode = isCubemap ? VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE : VK_SAMPLER_ADDRESS_MODE_REPEAT;
     VkSamplerCreateInfo samplerCreateInfo =
-        {
-            .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
-            .magFilter = VK_FILTER_LINEAR,
-            .minFilter = VK_FILTER_LINEAR,
-            .mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR,
-            .anisotropyEnable = VK_TRUE,
-            .maxAnisotropy = 8.0f,
-            .maxLod = (float)ktxTexture->numLevels};
+    {
+        .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+        .magFilter = VK_FILTER_LINEAR,
+        .minFilter = VK_FILTER_LINEAR,
+        .mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR,
+        .addressModeU = addressMode,
+        .addressModeV = addressMode,
+        .addressModeW = addressMode,
+        .anisotropyEnable = VK_TRUE,
+        .maxAnisotropy = 8.0f,
+        .maxLod = (float)ktxTexture->numLevels
+    };
     VK_CHECK(vkCreateSampler(device, &samplerCreateInfo, nullptr, &texture.sampler));
 
+    VkImageViewType viewType = isCubemap
+        ? (ktxTexture->numLayers > 1 ? VK_IMAGE_VIEW_TYPE_CUBE_ARRAY : VK_IMAGE_VIEW_TYPE_CUBE)
+        : (totalLayers > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D);
     VkImageViewCreateInfo viewInfo =
+    {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+        .image = texture.image,
+        .viewType = viewType,
+        .format = texImgInfo.format,
+        .subresourceRange =
         {
-            .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-            .image = texture.image,
-            .viewType = VK_IMAGE_VIEW_TYPE_2D,
-            .format = texImgInfo.format,
-            .subresourceRange =
-            {
-                .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-                .levelCount = ktxTexture->numLevels,
-                .layerCount = 1
-            }
-        };
+            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+            .levelCount = ktxTexture->numLevels,
+            .layerCount = totalLayers
+        }
+    };
     VK_CHECK(vkCreateImageView(device, &viewInfo, nullptr, &texture.imageView));
     
     texture.imageLayout = VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL;
     texture.format = texImgInfo.format;
-    texture.layerCount = ktxTexture->numLayers;
+    texture.layerCount = totalLayers;
     texture.flags = TEXTURE_FLAG_NONE;
     auto [it, _] = textureCache.emplace(loadInfo->filename, (TextureID)textureRegistryCount);
     texture.debug_name = it->first.c_str();
@@ -689,20 +756,22 @@ Pipeline LoadGraphicsPipeline(PipelineLoadInfo *pipelineInfo, VkShaderModule sha
             .stride = sizeof(Vertex),
             .inputRate = VK_VERTEX_INPUT_RATE_VERTEX};
 
-    VkVertexInputAttributeDescription vertexAttributes[3] =
-        {
-            {.location = 0, .binding = 0, .format = VK_FORMAT_R32G32B32_SFLOAT},
-            {.location = 1, .binding = 0, .format = VK_FORMAT_R32G32B32_SFLOAT, .offset = offsetof(Vertex, mNormal)},
-            {.location = 2, .binding = 0, .format = VK_FORMAT_R32G32_SFLOAT, .offset = offsetof(Vertex, mUv)},
+    VkVertexInputAttributeDescription vertexAttributes[4] =
+    {
+        {.location = 0, .binding = 0, .format = VK_FORMAT_R32G32B32_SFLOAT},
+        {.location = 1, .binding = 0, .format = VK_FORMAT_R32G32B32_SFLOAT, .offset = offsetof(Vertex, mNormal)},
+        {.location = 2, .binding = 0, .format = VK_FORMAT_R32G32_SFLOAT, .offset = offsetof(Vertex, mUv)},
+        {.location = 3, .binding = 0, .format = VK_FORMAT_R32G32B32A32_SFLOAT, .offset = offsetof(Vertex, mTangent)}
     };
 
     VkPipelineVertexInputStateCreateInfo vertexInputState =
-        {
-            .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
-            .vertexBindingDescriptionCount = 1,
-            .pVertexBindingDescriptions = &vertexBinding,
-            .vertexAttributeDescriptionCount = 3,
-            .pVertexAttributeDescriptions = vertexAttributes};
+    {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+        .vertexBindingDescriptionCount = 1,
+        .pVertexBindingDescriptions = &vertexBinding,
+        .vertexAttributeDescriptionCount = 4,
+        .pVertexAttributeDescriptions = vertexAttributes
+    };
     VkPipelineInputAssemblyStateCreateInfo inputAssemblyState =
         {
             .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,

@@ -8,6 +8,7 @@ void AssetLoaderDestroy();
 struct MeshLoadInfo
 {
     const char *filename;
+    const char *texturePath;
     uint32_t flags;
     MeshID *pLods = NULL;
     uint16_t numLods = 0;

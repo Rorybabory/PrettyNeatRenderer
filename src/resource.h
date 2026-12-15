@@ -19,6 +19,7 @@ struct Vertex
     glm::vec3 mPos;
     glm::vec3 mNormal;
     glm::vec2 mUv;
+    glm::vec4 mTangent; // w channel is the bitangent sign
 };
 
 typedef uint16_t MeshID;
@@ -129,4 +130,5 @@ struct GlobalData
     glm::vec4 lightPos{0.0f, -1000.0f, 1000.0f, 1.0f};
     glm::vec4 frustumPlanes[6];
     glm::vec4 cameraPos{0.0f, 0.0f, 0.0f, 1.0f};
+    TextureID cubemap;
 };

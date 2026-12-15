@@ -24,6 +24,8 @@ static TextureID gBufferAlbedo = INVALID_TEXTURE;
 static TextureID gBufferNormal = INVALID_TEXTURE;
 static TextureID gBufferMaterial = INVALID_TEXTURE;
 
+static TextureID cubemapTexture = INVALID_TEXTURE;
+
 #ifdef USE_OPENXR
 static BufferID globalDataXRBuffer[2];
 #endif
@@ -164,7 +166,7 @@ void GfxRenderPassRenderScene(VkCommandBuffer cmd, RGRenderPass *pRenderPass)
         .imageLayout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
-        .clearValue = {.color = {0.0f, 0.5f, 1.0f, 1.0f}}
+        .clearValue = {.color = {0.0f, 0.0f, 0.0f, 0.0f}}
     };
     VkRenderingAttachmentInfo normalAttachmentInfo =
     {
@@ -173,7 +175,7 @@ void GfxRenderPassRenderScene(VkCommandBuffer cmd, RGRenderPass *pRenderPass)
         .imageLayout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
-        .clearValue = {.color = {0.0f, 0.0f, 0.0f, 1.0f}}
+        .clearValue = {.color = {0.0f, 0.0f, 0.0f, 0.0f}}
     };
     VkRenderingAttachmentInfo materialAttachmentInfo =
     {
@@ -182,7 +184,7 @@ void GfxRenderPassRenderScene(VkCommandBuffer cmd, RGRenderPass *pRenderPass)
         .imageLayout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
-        .clearValue = {.color = {0.0f, 0.0f, 0.0f, 1.0f}}
+        .clearValue = {.color = {0.0f, 0.0f, 0.0f, 0.0f}}
     };
     VkRenderingAttachmentInfo colorAttachments[] = {albedoAttachmentInfo, normalAttachmentInfo, materialAttachmentInfo};
     VkRenderingAttachmentInfo depthAttachmentInfo =
@@ -694,9 +696,10 @@ static void DemoIndirect_CreateBuffers()
     indirectDataBuffer = CreateBuffer(&indirectBufferInfo);
 }
 
-void DemoIndirect_SetGlobalData(const GlobalData *pGlobalData, uint32_t viewIndex)
+void DemoIndirect_SetGlobalData(GlobalData *pGlobalData, uint32_t viewIndex)
 {
     uint32_t frameIndex = GfxGetFrameIndex();
+    pGlobalData->cubemap = cubemapTexture;
 #ifdef USE_OPENXR
     memcpy(GetBufferMappedAddress(globalDataXRBuffer[viewIndex], frameIndex), pGlobalData, sizeof(GlobalData));
 #else
@@ -767,6 +770,67 @@ void DemoIndirect_SponzaScene()
         DemoIndirect_SceneAddRenderable(currentScene, &renderableInfo);
     }
     DemoIndirect_SetRenderableData(&currentScene);
+}
+void DemoIndirect_NewSponzaScene()
+{
+    DemoIndirect_CreateScene(&currentScene);
+    MeshLoadInfo meshLoadInfo = 
+    {
+        .filename = "meshes/new_sponza.fbx"
+    };
+    MeshList meshList = {};
+    LoadMeshList(&meshLoadInfo, &meshList);
+    for (uint32_t i = 0; i < meshList.size; ++i)
+    {
+        RenderableCreateInfo renderableInfo =
+        {
+            .textureIDs = {
+                meshList.textures[4 * i + 0],
+                meshList.textures[4 * i + 1],
+                meshList.textures[4 * i + 2],
+            },
+            .transform = GfxGenerateModelMatrix(glm::vec3(0.0f, 0.0f, 0.0f), glm::vec3(0.01f, 0.01f, 0.01f), glm::vec3(0.0f, 0.0f, 0.0f)),
+            .tint = glm::vec4(1.0f, 1.0f, 1.0f, 1.0f),
+            .meshID = meshList.meshes[i],
+        };
+        DemoIndirect_SceneAddRenderable(currentScene, &renderableInfo);
+    }
+    DemoIndirect_SetRenderableData(&currentScene);
+}
+void DemoIndirect_PBRHelmet()
+{
+    DemoIndirect_CreateScene(&currentScene);
+    MeshLoadInfo meshLoadInfo = 
+    {
+        .filename = "meshes/SciFiHelmet.gltf",
+        .texturePath = "textures/scifi_helmet/"
+    };
+
+    MeshList meshList = {};
+    LoadMeshList(&meshLoadInfo, &meshList);
+    for (uint32_t i = 0; i < meshList.size; ++i)
+    {
+        RenderableCreateInfo renderableInfo =
+        {
+            .textureIDs = {
+                meshList.textures[4 * i + 0],
+                meshList.textures[4 * i + 1],
+                meshList.textures[4 * i + 2],
+                meshList.textures[4 * i + 3]
+            },
+            .transform = GfxGenerateModelMatrix(glm::vec3(0.0f, 0.0f, 0.0f), glm::vec3(0.01f, 0.01f, 0.01f), glm::vec3(0.0f, 0.0f, 0.0f)),
+            .tint = glm::vec4(1.0f, 1.0f, 1.0f, 1.0f),
+            .meshID = meshList.meshes[i],
+        };
+        DemoIndirect_SceneAddRenderable(currentScene, &renderableInfo);
+    }
+    DemoIndirect_SetRenderableData(&currentScene);
+
+    TextureLoadInfo cubemapLoadInfo =
+    {
+        .filename = "textures/hdris/ferndale_studio_12_1k_skybox.ktx2",
+    };
+    cubemapTexture = LoadTexture(&cubemapLoadInfo);
 }
 void DemoIndirect_MonkeyCubeScene()
 {
@@ -951,10 +1015,13 @@ void DemoIndirect_Init()
     DemoIndirect_CreateBuffers();
     GfxCreateComputePipelines();
     DemoIndirect_CreateDefaultPipeline();
+    
     GfxCreateRenderGraph();
     GfxCreateIndirectRenderGraph();
     // DemoIndirect_MonkeyCubeScene();
-    DemoIndirect_SponzaScene();
+    // DemoIndirect_SponzaScene();
+    // DemoIndirect_NewSponzaScene();
+    DemoIndirect_PBRHelmet();
 }
 void DemoIndirect_ImGui()
 {

@@ -5,24 +5,30 @@ struct VSInput
     float3 Pos;
     float3 Normal;
     float2 UV;
+    float4 tangent; //w channel is the sign of the bitangent
 };
 
 
 struct VSOutput
 {
     float4 Pos : SV_POSITION;
-    float3 Normal;
     float2 UV;
     float3 Factor;
     float3 LightVec;
     float3 ViewVec;
+    float3 T;
+    float3 B;
+    float3 N;
+
     uint32_t baseTextureID;
-    uint32_t bumpTextureID;
-    uint32_t alphaTextureID;
+    uint32_t normalTextureID;
+    uint32_t MRTextureID;
+    uint32_t AOTextureID;
 };
 
 [[vk::binding(0, 0)]]
 Sampler2D g_textures[4096];
+
 
 struct MatGenericPushConstants
 {
@@ -54,8 +60,10 @@ VSOutput main(VSInput input, uint instanceIndex: SV_VulkanInstanceID)
         float4(0.0f, 0.0f, 0.0f, 1.0f));
 
     float4 worldPos = mul(modelMat4, float4(input.Pos, 1.0f));
-
-    output.Normal = mul((float3x3)mul(pushConstants.globalData->view, modelMat4), input.Normal);
+    float3x3 normalMatrix = (float3x3)mul(pushConstants.globalData->view, modelMat4);
+    output.N = normalize(mul(normalMatrix, input.Normal));
+    output.T = normalize(mul(normalMatrix, input.tangent.xyz));
+    output.B = cross(output.N, output.T) * input.tangent.w;
     output.UV = input.UV;
     output.Pos = mul(pushConstants.globalData->projection, mul(pushConstants.globalData->view, worldPos));
     output.Factor = 1.0f;
@@ -65,8 +73,9 @@ VSOutput main(VSInput input, uint instanceIndex: SV_VulkanInstanceID)
     output.LightVec = lightViewPos.xyz - fragPos.xyz;
     output.ViewVec = -fragPos.xyz;
     output.baseTextureID = renderData.textureIDs_0_3.x;
-    output.bumpTextureID = renderData.textureIDs_0_3.y;
-    output.alphaTextureID = renderData.textureIDs_0_3.z;
+    output.normalTextureID = renderData.textureIDs_0_3.y;
+    output.MRTextureID = renderData.textureIDs_0_3.z;
+    output.AOTextureID = renderData.textureIDs_0_3.w;
     return output;
 }
 
@@ -81,15 +90,17 @@ GBufferOutput main(VSOutput input)
 {
     GBufferOutput output;
     output.color = float4(g_textures[input.baseTextureID].Sample(input.UV).rgb * input.Factor, 1.0f);
-    output.normal = OctahedralEncode(normalize(input.Normal));
-    output.material = float4(0.0f, 0.0f, 0.0f, 0.0f);
-    if (input.alphaTextureID != 0)
-    {
-        float alpha = g_textures[input.alphaTextureID].Sample(input.UV).r;
-        if (alpha < 0.5f)
-        {
-            discard;
-        }
-    }
+    float3 sampledNormal = g_textures[input.normalTextureID].Sample(input.UV).rgb;
+    float3 normal = normalize(mul(sampledNormal * 2 - 1, float3x3(input.T, input.B, input.N)));
+    output.normal = OctahedralEncode(normal);
+    output.material = float4(g_textures[input.MRTextureID].Sample(input.UV).rg, g_textures[input.AOTextureID].Sample(input.UV).b, 0.0f);
+    // if (input.alphaTextureID != 0)
+    // {
+    //     float alpha = g_textures[input.alphaTextureID].Sample(input.UV).r;
+    //     if (alpha < 0.5f)
+    //     {
+    //         discard;
+    //     }
+    // }
     return output;
 }

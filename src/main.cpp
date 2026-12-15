@@ -29,7 +29,7 @@ bool escapePressed = false;
 
 float deltaTime = 0.0f;
 
-const float cameraSpeed = 10.0f;
+const float cameraSpeed = 0.1f;
 const float mouseSensitivity = 0.1f;
 void MouseCallback(GLFWwindow *window, double xpos, double ypos)
 {
