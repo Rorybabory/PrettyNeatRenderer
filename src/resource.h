@@ -96,7 +96,7 @@ struct Pipeline
 
 struct RenderableCreateInfo
 {
-    uint16_t textureIDs[8];
+    uint16_t textureIDs[6];
     glm::mat4 transform;
     glm::vec4 tint;
     PipelineID pipelineID;
@@ -120,15 +120,4 @@ struct Scene
 {
     RenderableData *pRenderableData;
     uint32_t numRenderables = 0;
-};
-
-struct GlobalData
-{
-    glm::mat4 proj;
-    glm::mat4 view;
-    glm::mat4 invProj;
-    glm::vec4 lightPos{0.0f, -1000.0f, 1000.0f, 1.0f};
-    glm::vec4 frustumPlanes[6];
-    glm::vec4 cameraPos{0.0f, 0.0f, 0.0f, 1.0f};
-    TextureID cubemap;
 };

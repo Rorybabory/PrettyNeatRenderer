@@ -40,7 +40,10 @@ public struct GlobalData
     public float4 lightPos;
     public float4 frustumPlanes[6];
     public float4 cameraPos;
-    public uint16_t cubemap;
+    public uint16_t skybox;
+    public uint16_t specular;
+    public uint16_t irradiance;
+    public uint16_t brdfLut;
 };
 
 public bool isInsideFrustum(GlobalData * pGlobalData, float4 transformRow0, float4 transformRow1, float4 transformRow2, float3 bbMin, float3 bbMax)

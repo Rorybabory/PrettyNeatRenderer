@@ -2,10 +2,32 @@
 #include "vulkan_renderer.h"
 #include "resource.h"
 #include "asset_loader.h"
+#include <glm/gtc/matrix_transform.hpp>
+#include <glm/gtc/quaternion.hpp>
 #include <spdlog/spdlog.h>
 #include <imgui.h>
 #include <imgui_impl_vulkan.h>
 #include <string.h>
+#ifdef USE_OPENXR
+#include <openxr/openxr.h>
+#include <cmath>
+#endif
+
+struct GlobalData
+{
+    glm::mat4 proj;
+    glm::mat4 view;
+    glm::mat4 invProj;
+    glm::vec4 lightPos{0.0f, -1000.0f, 1000.0f, 1.0f};
+    glm::vec4 frustumPlanes[6];
+    glm::vec4 cameraPos{0.0f, 0.0f, 0.0f, 1.0f};
+    TextureID skybox;
+    TextureID specular;
+    TextureID irradiance;
+    TextureID brdfLut;
+};
+
+static glm::vec4 frustumPlanes[6];
 
 static RGCompiledRenderGraph compiledBaseRenderGraph;
 static RGCompiledRenderGraph compiledIndirectRenderGraph;
@@ -24,7 +46,10 @@ static TextureID gBufferAlbedo = INVALID_TEXTURE;
 static TextureID gBufferNormal = INVALID_TEXTURE;
 static TextureID gBufferMaterial = INVALID_TEXTURE;
 
-static TextureID cubemapTexture = INVALID_TEXTURE;
+static TextureID cubemapSkyboxTexture = INVALID_TEXTURE;
+static TextureID cubemapSpecularTexture = INVALID_TEXTURE;
+static TextureID cubemapIrradianceTexture = INVALID_TEXTURE;
+static TextureID brdfLutTexture = INVALID_TEXTURE;
 
 #ifdef USE_OPENXR
 static BufferID globalDataXRBuffer[2];
@@ -696,16 +721,105 @@ static void DemoIndirect_CreateBuffers()
     indirectDataBuffer = CreateBuffer(&indirectBufferInfo);
 }
 
-void DemoIndirect_SetGlobalData(GlobalData *pGlobalData, uint32_t viewIndex)
+static void DemoIndirect_SetGlobalData(GlobalData *pGlobalData, uint32_t viewIndex = 0)
 {
     uint32_t frameIndex = GfxGetFrameIndex();
-    pGlobalData->cubemap = cubemapTexture;
+    pGlobalData->skybox = cubemapSkyboxTexture;
+    pGlobalData->specular = cubemapSpecularTexture;
+    pGlobalData->irradiance = cubemapIrradianceTexture;
+    pGlobalData->brdfLut = brdfLutTexture;
+
 #ifdef USE_OPENXR
     memcpy(GetBufferMappedAddress(globalDataXRBuffer[viewIndex], frameIndex), pGlobalData, sizeof(GlobalData));
 #else
     memcpy(GetBufferMappedAddress(globalDataBuffer, frameIndex), pGlobalData, sizeof(GlobalData));
 #endif
 }
+
+void DemoIndirect_SetCameraData(glm::mat4 &cameraView, glm::vec3 cameraPos, float fov, float nearPlane, float farPlane, bool updateFrustum)
+{
+    GlobalData globalData;
+    globalData.proj = glm::perspective(glm::radians(fov), GfxGetAspectRatio(), nearPlane, farPlane);
+    globalData.proj[1][1] *= -1;
+    globalData.view = cameraView;
+    globalData.invProj = glm::inverse(globalData.proj);
+    globalData.cameraPos = glm::vec4(cameraPos.x, cameraPos.y, cameraPos.z, 1.0f);
+
+    // Calculate frustum planes
+    glm::mat4 vpt = glm::transpose(globalData.proj * globalData.view);
+    if (updateFrustum)
+    {
+        frustumPlanes[0] = (vpt[3] + vpt[0]); // left
+        frustumPlanes[1] = (vpt[3] - vpt[0]); // right
+        frustumPlanes[2] = (vpt[3] + vpt[1]); // bottom
+        frustumPlanes[3] = (vpt[3] - vpt[1]); // top
+        frustumPlanes[4] = vpt[2];           // near (Vulkan [0, 1] depth)
+        frustumPlanes[5] = (vpt[3] - vpt[2]); // far
+    }
+
+    memcpy(globalData.frustumPlanes, frustumPlanes, sizeof(glm::vec4) * 6);
+
+    DemoIndirect_SetGlobalData(&globalData);
+}
+
+#ifdef USE_OPENXR
+void DemoIndirect_SetCameraDataXR(XrView *view, uint32_t index, bool updateFrustum)
+{
+    const float nearPlane = 0.01f;
+    const float farPlane = 128.0f;
+    const XrFovf fov = view->fov;
+    const float tanLeft  = std::tan(fov.angleLeft);
+    const float tanRight = std::tan(fov.angleRight);
+    const float tanDown  = std::tan(fov.angleDown);
+    const float tanUp    = std::tan(fov.angleUp);
+
+    const float tanWidth  = tanRight - tanLeft;
+    const float tanHeight = tanDown - tanUp;
+
+    glm::mat4 proj(0.0f);
+    proj[0][0] = 2.0f / tanWidth;
+    proj[1][1] = 2.0f / tanHeight;
+    proj[2][0] = (tanRight + tanLeft) / tanWidth;
+    proj[2][1] = (tanUp + tanDown) / tanHeight;
+    proj[2][2] = -farPlane / (farPlane - nearPlane);
+    proj[2][3] = -1.0f;
+    proj[3][2] = -(farPlane * nearPlane) / (farPlane - nearPlane);
+    XrPosef pose = view->pose;
+    glm::quat orientation(
+        pose.orientation.w,
+        pose.orientation.x,
+        pose.orientation.y,
+        pose.orientation.z
+    );
+    glm::vec3 position(
+        pose.position.x,
+        pose.position.y,
+        pose.position.z
+    );
+    glm::mat4 cameraToWorld = glm::translate(glm::mat4(1.0f), position) * glm::mat4_cast(orientation);
+
+    GlobalData globalData = {};
+    globalData.proj = proj;
+    globalData.view = glm::inverse(cameraToWorld);
+    globalData.cameraPos = glm::vec4(position.x, position.y, position.z, 1.0f);
+    globalData.invProj = glm::inverse(globalData.proj);
+    // Calculate frustum planes
+    glm::mat4 vpt = glm::transpose(globalData.proj * globalData.view);
+    if (updateFrustum)
+    {
+        frustumPlanes[0] = (vpt[3] + vpt[0]); // left
+        frustumPlanes[1] = (vpt[3] - vpt[0]); // right
+        frustumPlanes[2] = (vpt[3] + vpt[1]); // bottom
+        frustumPlanes[3] = (vpt[3] - vpt[1]); // top
+        frustumPlanes[4] = vpt[2];           // near (Vulkan [0, 1] depth)
+        frustumPlanes[5] = (vpt[3] - vpt[2]); // far
+    }
+
+    memcpy(globalData.frustumPlanes, frustumPlanes, sizeof(glm::vec4) * 6);
+
+    DemoIndirect_SetGlobalData(&globalData, index);
+}
+#endif
 
 static void DemoIndirect_CreateScene(Scene *pScene)
 {
@@ -745,6 +859,22 @@ static void DemoIndirect_SetRenderableData(Scene *pScene)
         memcpy(GetBufferMappedAddress(renderableDataBuffer, i), pScene->pRenderableData, sizeof(RenderableData) * pScene->numRenderables);
     }
 }
+
+void DemoIndirect_GenerateCubemaps()
+{
+    TextureLoadInfo cubemapLoadInfo =
+    {
+        .filename = "textures/hdris/belfast_sunset_puresky_1k_skybox.ktx2",
+    };
+    cubemapSkyboxTexture = LoadTexture(&cubemapLoadInfo);
+    cubemapLoadInfo.filename = "textures/hdris/belfast_sunset_puresky_1k_specular.ktx2";
+    cubemapSpecularTexture = LoadTexture(&cubemapLoadInfo);
+    cubemapLoadInfo.filename = "textures/hdris/belfast_sunset_puresky_1k_irradiance.ktx2";
+    cubemapIrradianceTexture = LoadTexture(&cubemapLoadInfo);
+    cubemapLoadInfo.filename = "textures/hdris/brdf_lut.ktx2";
+    brdfLutTexture = LoadTexture(&cubemapLoadInfo);
+}
+
 void DemoIndirect_SponzaScene()
 {
     DemoIndirect_CreateScene(&currentScene);
@@ -776,7 +906,8 @@ void DemoIndirect_NewSponzaScene()
     DemoIndirect_CreateScene(&currentScene);
     MeshLoadInfo meshLoadInfo = 
     {
-        .filename = "meshes/new_sponza.fbx"
+        .filename = "meshes/Sponza.gltf",
+        .texturePath = "textures/pbr_sponza/"
     };
     MeshList meshList = {};
     LoadMeshList(&meshLoadInfo, &meshList);
@@ -785,9 +916,11 @@ void DemoIndirect_NewSponzaScene()
         RenderableCreateInfo renderableInfo =
         {
             .textureIDs = {
-                meshList.textures[4 * i + 0],
-                meshList.textures[4 * i + 1],
-                meshList.textures[4 * i + 2],
+                meshList.textures[5 * i + 0],
+                meshList.textures[5 * i + 1],
+                meshList.textures[5 * i + 2],
+                meshList.textures[5 * i + 3],
+                meshList.textures[5 * i + 4]
             },
             .transform = GfxGenerateModelMatrix(glm::vec3(0.0f, 0.0f, 0.0f), glm::vec3(0.01f, 0.01f, 0.01f), glm::vec3(0.0f, 0.0f, 0.0f)),
             .tint = glm::vec4(1.0f, 1.0f, 1.0f, 1.0f),
@@ -796,6 +929,8 @@ void DemoIndirect_NewSponzaScene()
         DemoIndirect_SceneAddRenderable(currentScene, &renderableInfo);
     }
     DemoIndirect_SetRenderableData(&currentScene);
+
+    DemoIndirect_GenerateCubemaps();
 }
 void DemoIndirect_PBRHelmet()
 {
@@ -813,24 +948,21 @@ void DemoIndirect_PBRHelmet()
         RenderableCreateInfo renderableInfo =
         {
             .textureIDs = {
-                meshList.textures[4 * i + 0],
-                meshList.textures[4 * i + 1],
-                meshList.textures[4 * i + 2],
-                meshList.textures[4 * i + 3]
+                meshList.textures[5 * i + 0],
+                meshList.textures[5 * i + 1],
+                meshList.textures[5 * i + 2],
+                meshList.textures[5 * i + 3],
+                meshList.textures[5 * i + 4],
             },
-            .transform = GfxGenerateModelMatrix(glm::vec3(0.0f, 0.0f, 0.0f), glm::vec3(0.01f, 0.01f, 0.01f), glm::vec3(0.0f, 0.0f, 0.0f)),
+            .transform = GfxGenerateModelMatrix(glm::vec3(5.0f, 0.0f, 0.0f), glm::vec3(1.0f, 1.0f, 1.0f), glm::vec3(0.0f, 0.0f, 0.0f)),
             .tint = glm::vec4(1.0f, 1.0f, 1.0f, 1.0f),
             .meshID = meshList.meshes[i],
         };
         DemoIndirect_SceneAddRenderable(currentScene, &renderableInfo);
     }
     DemoIndirect_SetRenderableData(&currentScene);
-
-    TextureLoadInfo cubemapLoadInfo =
-    {
-        .filename = "textures/hdris/ferndale_studio_12_1k_skybox.ktx2",
-    };
-    cubemapTexture = LoadTexture(&cubemapLoadInfo);
+    
+    DemoIndirect_GenerateCubemaps();
 }
 void DemoIndirect_MonkeyCubeScene()
 {
@@ -1020,8 +1152,8 @@ void DemoIndirect_Init()
     GfxCreateIndirectRenderGraph();
     // DemoIndirect_MonkeyCubeScene();
     // DemoIndirect_SponzaScene();
-    // DemoIndirect_NewSponzaScene();
-    DemoIndirect_PBRHelmet();
+    DemoIndirect_NewSponzaScene();
+    // DemoIndirect_PBRHelmet();
 }
 void DemoIndirect_ImGui()
 {

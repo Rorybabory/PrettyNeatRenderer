@@ -24,6 +24,7 @@ struct VSOutput
     uint32_t normalTextureID;
     uint32_t MRTextureID;
     uint32_t AOTextureID;
+    uint32_t alphaTextureID;
 };
 
 [[vk::binding(0, 0)]]
@@ -76,6 +77,7 @@ VSOutput main(VSInput input, uint instanceIndex: SV_VulkanInstanceID)
     output.normalTextureID = renderData.textureIDs_0_3.y;
     output.MRTextureID = renderData.textureIDs_0_3.z;
     output.AOTextureID = renderData.textureIDs_0_3.w;
+    output.alphaTextureID = renderData.textureIDs_4_5.x;
     return output;
 }
 
@@ -89,18 +91,44 @@ struct GBufferOutput {
 GBufferOutput main(VSOutput input)
 {
     GBufferOutput output;
-    output.color = float4(g_textures[input.baseTextureID].Sample(input.UV).rgb * input.Factor, 1.0f);
-    float3 sampledNormal = g_textures[input.normalTextureID].Sample(input.UV).rgb;
-    float3 normal = normalize(mul(sampledNormal * 2 - 1, float3x3(input.T, input.B, input.N)));
+    float4 color = float4(1.0f, 1.0f, 1.0f, 1.0f);
+    if (input.baseTextureID != 0xFFFF)
+    {
+        color = g_textures[input.baseTextureID].Sample(input.UV).rgba;
+    }
+    output.color = float4(color.rgb * input.Factor, 1.0f);
+
+    float3 normal = normalize(input.N);
+    if (input.normalTextureID != 0xFFFF)
+    {
+        float3 sampledNormal = g_textures[input.normalTextureID].Sample(input.UV).rgb;
+        normal = normalize(mul(sampledNormal * 2.0f - 1.0f, float3x3(input.T, input.B, input.N)));
+    }
     output.normal = OctahedralEncode(normal);
-    output.material = float4(g_textures[input.MRTextureID].Sample(input.UV).rg, g_textures[input.AOTextureID].Sample(input.UV).b, 0.0f);
-    // if (input.alphaTextureID != 0)
-    // {
-    //     float alpha = g_textures[input.alphaTextureID].Sample(input.UV).r;
-    //     if (alpha < 0.5f)
-    //     {
-    //         discard;
-    //     }
-    // }
+
+    float2 mr = float2(0.0f, 0.5f);
+    if (input.MRTextureID != 0xFFFF)
+    {
+        mr = g_textures[input.MRTextureID].Sample(input.UV).bg; // x = metallic (B), y = roughness (G)
+    }
+    float ao = 1.0f;
+    if (input.AOTextureID != 0xFFFF)
+    {
+        ao = g_textures[input.AOTextureID].Sample(input.UV).r;
+    }
+
+    output.material = float4(mr.x, mr.y, ao, 0.0f);
+    if (color.a < 0.5f)
+    {
+        discard;
+    }
+    if (input.alphaTextureID != 0xFFFF)
+    {
+        float alpha = g_textures[input.alphaTextureID].Sample(input.UV).r;
+        if (alpha < 0.5f)
+        {
+            discard;
+        }
+    }
     return output;
 }

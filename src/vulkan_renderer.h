@@ -45,15 +45,12 @@ void GfxHandleOpenXREvents();
 void GfxGetViewConfigurationViews();
 void GfxCreateXRSwapchain();
 int GfxRenderXR();
-void GfxSetCameraDataXR(XrView * view, uint32_t index, bool updateFrustum);
 uint32_t GfxGetXRViewID();
 VkExtent2D GfxGetXRViewExtent(uint32_t viewID);
 VkImageView GfxGetXRCurrentColorImageView();
 VkImageView GfxGetXRCurrentDepthImageView();
 #endif
 void GfxUpdateTextures(Texture *textures, uint32_t count, uint32_t offset);
-
-void GfxSetCameraData(glm::mat4 & cameraView, glm::vec3 cameraPos, float fov, float nearPlane, float farPlane, bool updateFrustum);
 
 VkCommandBuffer GfxCreateOneTimeCmdBuffer();
 

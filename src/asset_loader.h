@@ -19,6 +19,13 @@ Mesh *GetMesh(MeshID id);
 const Mesh *GetMeshRegistry();
 uint32_t GetNumMeshes();
 
+enum TextureLoadFlags
+{
+    TEXTURE_LOAD_FLAG_DEFAULT = 0,
+    TEXTURE_LOAD_FLAG_SRGB    = 1 << 0,
+    TEXTURE_LOAD_FLAG_LINEAR  = 1 << 1,
+};
+
 struct TextureLoadInfo
 {
     const char *filename;

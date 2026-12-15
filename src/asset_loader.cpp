@@ -325,42 +325,52 @@ void LoadMeshList(MeshLoadInfo *loadInfo, MeshList * list)
             if (material->GetTexture(aiTextureType_BASE_COLOR, 0, &path) == aiReturn_SUCCESS)
             {
                 BuildTexturePath(fullPath, sizeof(fullPath), loadInfo->texturePath, path_cstr);
-                texLoadInfo = {.filename = fullPath};
+                texLoadInfo = {.filename = fullPath, .flags = TEXTURE_LOAD_FLAG_SRGB};
                 
                 TextureID tex = LoadTexture(&texLoadInfo);
-                list->textures[4 * i + 0] = tex;
+                list->textures[5 * i + 0] = tex;
             }else {
-                list->textures[4 * i + 0] = 0;
+                list->textures[5 * i + 0] = INVALID_TEXTURE;
             }
             if (material->GetTexture(aiTextureType_NORMALS, 0, &path) == aiReturn_SUCCESS)
             {
                 BuildTexturePath(fullPath, sizeof(fullPath), loadInfo->texturePath, path_cstr);
-                texLoadInfo = {.filename = fullPath};
+                texLoadInfo = {.filename = fullPath, .flags = TEXTURE_LOAD_FLAG_LINEAR};
 
                 TextureID tex = LoadTexture(&texLoadInfo);
-                list->textures[4 * i + 1] = tex;
+                list->textures[5 * i + 1] = tex;
             }else {
-                list->textures[4 * i + 1] = 0;
+                list->textures[5 * i + 1] = INVALID_TEXTURE;
             }
             if (material->GetTexture(aiTextureType_GLTF_METALLIC_ROUGHNESS, 0, &path) == aiReturn_SUCCESS)
             {
                 BuildTexturePath(fullPath, sizeof(fullPath), loadInfo->texturePath, path_cstr);
-                texLoadInfo = {.filename = fullPath};
+                texLoadInfo = {.filename = fullPath, .flags = TEXTURE_LOAD_FLAG_LINEAR};
 
                 TextureID tex = LoadTexture(&texLoadInfo);
-                list->textures[4 * i + 2] = tex;
+                list->textures[5 * i + 2] = tex;
             }else {
-                list->textures[4 * i + 2] = 0;
+                list->textures[5 * i + 2] = INVALID_TEXTURE;
             }
             if (material->GetTexture(aiTextureType_LIGHTMAP, 0, &path) == aiReturn_SUCCESS)
             {
                 BuildTexturePath(fullPath, sizeof(fullPath), loadInfo->texturePath, path_cstr);
-                texLoadInfo = {.filename = fullPath};
+                texLoadInfo = {.filename = fullPath, .flags = TEXTURE_LOAD_FLAG_LINEAR};
 
                 TextureID tex = LoadTexture(&texLoadInfo);
-                list->textures[4 * i + 3] = tex;
+                list->textures[5 * i + 3] = tex;
             }else {
-                list->textures[4 * i + 3] = 0;
+                list->textures[5 * i + 3] = INVALID_TEXTURE;
+            }
+            if (material->GetTexture(aiTextureType_OPACITY, 0, &path) == aiReturn_SUCCESS)
+            {
+                BuildTexturePath(fullPath, sizeof(fullPath), loadInfo->texturePath, path_cstr);
+                texLoadInfo = {.filename = fullPath, .flags = TEXTURE_LOAD_FLAG_LINEAR};
+
+                TextureID tex = LoadTexture(&texLoadInfo);
+                list->textures[5 * i + 4] = tex;
+            }else {
+                list->textures[5 * i + 4] = INVALID_TEXTURE;
             }
         }
     }
@@ -487,6 +497,14 @@ TextureID LoadTexture(TextureLoadInfo *loadInfo)
 
     bool isCubemap = ktxTexture->isCubemap;
     uint32_t totalLayers = ktxTexture->numLayers * ktxTexture->numFaces;
+    VkFormat texFormat = ktxTexture_GetVkFormat(ktxTexture);
+    if (texFormat == VK_FORMAT_R8G8B8A8_SRGB || texFormat == VK_FORMAT_R8G8B8A8_UNORM)
+    {
+        if (loadInfo->flags & TEXTURE_LOAD_FLAG_LINEAR)
+            texFormat = VK_FORMAT_R8G8B8A8_UNORM;
+        else if (loadInfo->flags & TEXTURE_LOAD_FLAG_SRGB)
+            texFormat = VK_FORMAT_R8G8B8A8_SRGB;
+    }
 
     // Create Image
     VkImageCreateInfo texImgInfo =
@@ -494,7 +512,7 @@ TextureID LoadTexture(TextureLoadInfo *loadInfo)
         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
         .flags = isCubemap ? (VkImageCreateFlags)VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0,
         .imageType = VK_IMAGE_TYPE_2D,
-        .format = ktxTexture_GetVkFormat(ktxTexture),
+        .format = texFormat,
         .extent = {.width = ktxTexture->baseWidth, .height = ktxTexture->baseHeight, .depth = 1},
         .mipLevels = ktxTexture->numLevels,
         .arrayLayers = totalLayers,
