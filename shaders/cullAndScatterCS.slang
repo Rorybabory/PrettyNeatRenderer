@@ -6,6 +6,7 @@ struct CullAndScatterPushConstants
     Mesh *g_indirectData;
     RenderableData *renderableData;
     uint32_t *renderableIndices;
+    CullView * cullView;
     uint32_t numRenderables;
 };
 
@@ -20,6 +21,7 @@ void main(uniform CullAndScatterPushConstants pushConstants, uint3 threadId: SV_
     uint16_t meshID = renderable.mesh;
     if (isInsideFrustum(
             pushConstants.g_GlobalData,
+            pushConstants.cullView,
             renderable.transformRow0,
             renderable.transformRow1,
             renderable.transformRow2,
@@ -34,7 +36,7 @@ void main(uniform CullAndScatterPushConstants pushConstants, uint3 threadId: SV_
                                           renderable.transformRow2.w,
                                           1.0f);
 
-            float distance = length(renderablePos - pushConstants.g_GlobalData->cameraPos) * 0.2f;
+            float distance = length(renderablePos - pushConstants.cullView->cameraPos) * 0.2f;
 
             uint index = clamp(uint(floor(distance + 1.0f)), 0u, uint(numLODs));
             if (distance > 1.0f)

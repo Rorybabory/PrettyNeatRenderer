@@ -116,6 +116,12 @@ struct RenderableData
     glm::vec4 transformRow2;
 };
 
+struct CullView
+{
+    glm::vec4 frustumPlanes[6];
+    glm::vec4 cameraPos;
+};
+
 struct Scene
 {
     RenderableData *pRenderableData;

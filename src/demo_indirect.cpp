@@ -19,8 +19,6 @@ struct GlobalData
     glm::mat4 view;
     glm::mat4 invProj;
     glm::vec4 lightPos{0.0f, -1000.0f, 1000.0f, 1.0f};
-    glm::vec4 frustumPlanes[6];
-    glm::vec4 cameraPos{0.0f, 0.0f, 0.0f, 1.0f};
     TextureID skybox;
     TextureID specular;
     TextureID irradiance;
@@ -40,6 +38,10 @@ static BufferID indirectDataBuffer;
 static BufferID globalDataBuffer;
 static BufferID renderableDataBuffer;
 static BufferID renderableIndexBuffer;
+
+static BufferID defaultCullViewBuffer;
+static BufferID shadowCullViewBuffer;
+
 static TextureID depthTargetTexture = INVALID_TEXTURE;
 
 static TextureID gBufferAlbedo = INVALID_TEXTURE;
@@ -67,6 +69,7 @@ struct CullAndScatterPushConstants
     VkDeviceAddress indirectAddress;
     VkDeviceAddress renderableDataAddress;
     VkDeviceAddress renderableIndexAddress;
+    VkDeviceAddress cullViewAddress;
     uint32_t numRenderables;
 };
 
@@ -123,6 +126,7 @@ void GfxRenderPassCullAndScatter(VkCommandBuffer cmd, RGRenderPass *pRenderPass)
         .indirectAddress = GetBufferDeviceAddress(indirectDataBuffer, frameIndex),
         .renderableDataAddress = GetBufferDeviceAddress(renderableDataBuffer, frameIndex),
         .renderableIndexAddress = GetBufferDeviceAddress(renderableIndexBuffer, frameIndex),
+        .cullViewAddress = GetBufferDeviceAddress(defaultCullViewBuffer, frameIndex),
         .numRenderables = currentScene.numRenderables
     };
     vkCmdPushConstants(cmd, GetPipeline(pipelineCullAndScatterCS)->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(CullAndScatterPushConstants), &cullPushConstants);
@@ -628,6 +632,16 @@ static void DemoIndirect_CreateBuffers()
         .flags = BUFFER_FLAG_INDIRECT_BUFFER | BUFFER_FLAG_PER_FRAME | BUFFER_FLAG_MAPPED
     };
     indirectDataBuffer = CreateBuffer(&indirectBufferInfo);
+
+    BufferCreateInfo cullViewBufferInfo = 
+    {
+        .debugName = "Default Cull View",
+        .size = sizeof(CullView),
+        .flags = BUFFER_FLAG_PER_FRAME | BUFFER_FLAG_MAPPED
+    };
+    defaultCullViewBuffer = CreateBuffer(&cullViewBufferInfo);
+    cullViewBufferInfo.debugName = "Shadow Cull View";
+    shadowCullViewBuffer = CreateBuffer(&cullViewBufferInfo);
 }
 
 static void DemoIndirect_SetGlobalData(GlobalData *pGlobalData, uint32_t viewIndex = 0)
@@ -645,28 +659,54 @@ static void DemoIndirect_SetGlobalData(GlobalData *pGlobalData, uint32_t viewInd
 #endif
 }
 
+void DemoIndirect_GetFrustumPlanes(glm::mat4 viewProj, glm::vec4 * pFrustumPlanes)
+{
+    glm::mat4 vpt = glm::transpose(viewProj);
+    
+    pFrustumPlanes[0] = (vpt[3] + vpt[0]); // left
+    pFrustumPlanes[1] = (vpt[3] - vpt[0]); // right
+    pFrustumPlanes[2] = (vpt[3] + vpt[1]); // bottom
+    pFrustumPlanes[3] = (vpt[3] - vpt[1]); // top
+    pFrustumPlanes[4] = vpt[2];           // near (Vulkan [0, 1] depth)
+    pFrustumPlanes[5] = (vpt[3] - vpt[2]); // far
+}
+
 void DemoIndirect_SetCameraData(glm::mat4 &cameraView, glm::vec3 cameraPos, float fov, float nearPlane, float farPlane, bool updateFrustum)
 {
-    GlobalData globalData;
+    GlobalData globalData = GlobalData();
     globalData.proj = glm::perspective(glm::radians(fov), GfxGetAspectRatio(), nearPlane, farPlane);
     globalData.proj[1][1] *= -1;
     globalData.view = cameraView;
     globalData.invProj = glm::inverse(globalData.proj);
-    globalData.cameraPos = glm::vec4(cameraPos.x, cameraPos.y, cameraPos.z, 1.0f);
 
-    // Calculate frustum planes
-    glm::mat4 vpt = glm::transpose(globalData.proj * globalData.view);
+    CullView defaultCullView{};
+    defaultCullView.cameraPos = glm::vec4(cameraPos.x, cameraPos.y, cameraPos.z, 1.0f);
+
+    // Calculate camera frustum planes
     if (updateFrustum)
     {
-        frustumPlanes[0] = (vpt[3] + vpt[0]); // left
-        frustumPlanes[1] = (vpt[3] - vpt[0]); // right
-        frustumPlanes[2] = (vpt[3] + vpt[1]); // bottom
-        frustumPlanes[3] = (vpt[3] - vpt[1]); // top
-        frustumPlanes[4] = vpt[2];           // near (Vulkan [0, 1] depth)
-        frustumPlanes[5] = (vpt[3] - vpt[2]); // far
+        DemoIndirect_GetFrustumPlanes(globalData.proj * globalData.view, frustumPlanes);
     }
+    memcpy(defaultCullView.frustumPlanes, frustumPlanes, sizeof(glm::vec4) * 6);
 
-    memcpy(globalData.frustumPlanes, frustumPlanes, sizeof(glm::vec4) * 6);
+
+    // Calculate Shadow Matrix and Frustum
+    float near_plane = 1.0f, far_plane = 7.5f;
+    glm::mat4 shadowProjection = glm::ortho(-10.0f, 10.0f, -10.0f, 10.0f, near_plane, far_plane);  
+    glm::mat4 shadowView = glm::lookAt(glm::vec3(globalData.lightPos), 
+                                  glm::vec3( 0.0f, 0.0f,  0.0f), 
+                                  glm::vec3( 0.0f, 1.0f,  0.0f));  
+    
+    glm::mat4 shadowSpaceMatrix = shadowProjection * shadowView;
+
+    CullView shadowCullView{};
+    shadowCullView.cameraPos = globalData.lightPos;
+    DemoIndirect_GetFrustumPlanes(shadowSpaceMatrix, shadowCullView.frustumPlanes);
+
+    uint32_t frameIndex = GfxGetFrameIndex();
+
+    memcpy(GetBufferMappedAddress(defaultCullViewBuffer, frameIndex), &defaultCullView, sizeof(CullView));
+    memcpy(GetBufferMappedAddress(shadowCullViewBuffer, frameIndex), &shadowCullView, sizeof(CullView));
 
     DemoIndirect_SetGlobalData(&globalData);
 }

@@ -38,15 +38,19 @@ public struct GlobalData
     public float4x4 view;
     public float4x4 invProj;
     public float4 lightPos;
-    public float4 frustumPlanes[6];
-    public float4 cameraPos;
     public uint16_t skybox;
     public uint16_t specular;
     public uint16_t irradiance;
     public uint16_t brdfLut;
 };
 
-public bool isInsideFrustum(GlobalData * pGlobalData, float4 transformRow0, float4 transformRow1, float4 transformRow2, float3 bbMin, float3 bbMax)
+public struct CullView
+{
+    public float4 frustumPlanes[6];
+    public float4 cameraPos;
+};
+
+public bool isInsideFrustum(GlobalData * pGlobalData, CullView * pCullView, float4 transformRow0, float4 transformRow1, float4 transformRow2, float3 bbMin, float3 bbMax)
 {
     float4x4 modelMat = float4x4(
         transformRow0,
@@ -67,7 +71,7 @@ public bool isInsideFrustum(GlobalData * pGlobalData, float4 transformRow0, floa
         }
     }
     for (uint i = 0; i < 6; ++i) {
-        const float4 g = pGlobalData->frustumPlanes[i];
+        const float4 g = pCullView->frustumPlanes[i];
         if ((dot(g, float4(newMin.x, newMin.y, newMin.z, 1.0f)) < 0.0) &&
             (dot(g, float4(newMax.x, newMin.y, newMin.z, 1.0f)) < 0.0) &&
             (dot(g, float4(newMin.x, newMax.y, newMin.z, 1.0f)) < 0.0) &&
