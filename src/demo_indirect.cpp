@@ -55,22 +55,15 @@ static TextureID brdfLutTexture = INVALID_TEXTURE;
 static BufferID globalDataXRBuffer[2];
 #endif
 
-struct MeshOffsetsPushConstants
+struct ClearIndirectPushConstants
 {
     VkDeviceAddress indirectAddress;
     uint32_t numMeshes;
 };
 
-struct IncrementIndirectPushConstants
+struct CullAndScatterPushConstants
 {
     VkDeviceAddress globalDataAddress;
-    VkDeviceAddress indirectAddress;
-    VkDeviceAddress renderableDataAddress;
-    uint32_t numRenderables;
-};
-
-struct CalculateIndicesPushConstants
-{
     VkDeviceAddress indirectAddress;
     VkDeviceAddress renderableDataAddress;
     VkDeviceAddress renderableIndexAddress;
@@ -95,73 +88,44 @@ struct GBufferLightingPushConstants
 };
 
 static PipelineID pipelineClearIndirectCS;
-static PipelineID pipelineIncrementIndirectCS;
-static PipelineID pipelineMeshOffsetsIndirectCS;
-static PipelineID pipelineIndicesIndirectCS;
+static PipelineID pipelineCullAndScatterCS;
 static PipelineID pipelineDefaultScene;
 
 static PipelineID pipelineGBufferLighting;
 
 void GfxRenderPassClearIndirect(VkCommandBuffer cmd, RGRenderPass *pRenderPass)
 {
-    VkDeviceAddress indirectDataAddress = GetBufferDeviceAddress(indirectDataBuffer, GfxGetFrameIndex());
-    vkCmdPushConstants(cmd, GetPipeline(pipelineClearIndirectCS)->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(VkDeviceAddress), &indirectDataAddress);
+    uint32_t numMeshes = (uint32_t)GetNumMeshes();
+    ClearIndirectPushConstants clearPushConstants =
+    {
+        .indirectAddress = GetBufferDeviceAddress(indirectDataBuffer, GfxGetFrameIndex()),
+        .numMeshes = numMeshes
+    };
+    vkCmdPushConstants(cmd, GetPipeline(pipelineClearIndirectCS)->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ClearIndirectPushConstants), &clearPushConstants);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, GetPipeline(pipelineClearIndirectCS)->pipeline);
-    vkCmdDispatch(cmd, GetNumMeshes(), 1, 1);
+    vkCmdDispatch(cmd, (numMeshes + 63) / 64, 1, 1);
 }
-void GfxRenderPassIncrementIndirect(VkCommandBuffer cmd, RGRenderPass *pRenderPass)
+
+void GfxRenderPassCullAndScatter(VkCommandBuffer cmd, RGRenderPass *pRenderPass)
 {
     uint32_t frameIndex = GfxGetFrameIndex();
 
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, GetPipeline(pipelineIncrementIndirectCS)->pipeline);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, GetPipeline(pipelineCullAndScatterCS)->pipeline);
 
     VkDeviceAddress globalAddress = GetBufferDeviceAddress(globalDataBuffer, frameIndex);
     #ifdef USE_OPENXR
         globalAddress = GetBufferDeviceAddress(globalDataXRBuffer[GfxGetXRViewID()], frameIndex);
     #endif
 
-    IncrementIndirectPushConstants incrementIndirectPushConstants =
+    CullAndScatterPushConstants cullPushConstants =
     {
         .globalDataAddress = globalAddress,
         .indirectAddress = GetBufferDeviceAddress(indirectDataBuffer, frameIndex),
         .renderableDataAddress = GetBufferDeviceAddress(renderableDataBuffer, frameIndex),
+        .renderableIndexAddress = GetBufferDeviceAddress(renderableIndexBuffer, frameIndex),
         .numRenderables = currentScene.numRenderables
     };
-    vkCmdPushConstants(cmd, GetPipeline(pipelineIncrementIndirectCS)->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(IncrementIndirectPushConstants), &incrementIndirectPushConstants);
-    vkCmdDispatch(cmd, (currentScene.numRenderables + 63) / 64, 1, 1);
-
-}
-void GfxRenderPassMeshOffsets(VkCommandBuffer cmd, RGRenderPass *pRenderPass)
-{
-    VkDeviceAddress indirectDataAddress = GetBufferDeviceAddress(indirectDataBuffer, GfxGetFrameIndex());
-    uint32_t numMeshes = GetNumMeshes();
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, GetPipeline(pipelineMeshOffsetsIndirectCS)->pipeline);
-    MeshOffsetsPushConstants meshOffsetsPushConstants = 
-    {
-        .indirectAddress = indirectDataAddress,
-        .numMeshes = numMeshes
-    };
-    vkCmdPushConstants(cmd, GetPipeline(pipelineMeshOffsetsIndirectCS)->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(MeshOffsetsPushConstants), &meshOffsetsPushConstants);
-    vkCmdDispatch(cmd, 1, 1, 1);
-
-}
-void GfxRenderPassRenderableIndices(VkCommandBuffer cmd, RGRenderPass *pRenderPass)
-{
-    uint32_t frameIndex = GfxGetFrameIndex();
-
-    VkDeviceAddress indirectDataAddress = GetBufferDeviceAddress(indirectDataBuffer, frameIndex);
-    VkDeviceAddress renderableDataAddress = GetBufferDeviceAddress(renderableDataBuffer, frameIndex);
-    VkDeviceAddress renderableIndexAddress = GetBufferDeviceAddress(renderableIndexBuffer, frameIndex);
-
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, GetPipeline(pipelineIndicesIndirectCS)->pipeline);
-    CalculateIndicesPushConstants calculateIndicesPushConstants =
-    {
-        .indirectAddress = indirectDataAddress,
-        .renderableDataAddress = renderableDataAddress,
-        .renderableIndexAddress = renderableIndexAddress,
-        .numRenderables = currentScene.numRenderables
-    };
-    vkCmdPushConstants(cmd, GetPipeline(pipelineIndicesIndirectCS)->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(CalculateIndicesPushConstants), &calculateIndicesPushConstants);
+    vkCmdPushConstants(cmd, GetPipeline(pipelineCullAndScatterCS)->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(CullAndScatterPushConstants), &cullPushConstants);
     vkCmdDispatch(cmd, (currentScene.numRenderables + 63) / 64, 1, 1);
 }
 static void GfxRenderScene(VkCommandBuffer &cmd, bool useIndices
@@ -412,84 +376,40 @@ void GfxCreateIndirectRenderGraph()
     clearPass.numDependencies = 0;
     RGRenderPassID clearPassID = RGAddRenderPass(renderGraph, clearPass);
 
-    // ------------ Increment Indirect (Increments the number of instances based on visibility) ---
+    // ------------ Cull & Scatter (Frustum cull, LOD select, and write renderable indices) -----
     #ifdef USE_OPENXR
         BufferID globalBuffer = globalDataXRBuffer[GfxGetXRViewID()];
     #else
         BufferID globalBuffer = globalDataBuffer;
     #endif
-    RGRenderPass incrementIndirectPass = {};
-    incrementIndirectPass.name = "Increment Indirect Pass";
-    incrementIndirectPass.pReadBuffers[0] = {
+    RGRenderPass cullAndScatterPass = {};
+    cullAndScatterPass.name = "Cull And Scatter Pass";
+    cullAndScatterPass.pReadBuffers[0] = {
         .buffer = globalBuffer,
         .stage = RG_STAGE_COMPUTE_SHADER
     };
-    incrementIndirectPass.pReadBuffers[1] = {
+    cullAndScatterPass.pReadBuffers[1] = {
         .buffer = indirectDataBuffer,
         .stage = RG_STAGE_COMPUTE_SHADER
     };
-    incrementIndirectPass.pReadBuffers[2] = {
+    cullAndScatterPass.pReadBuffers[2] = {
         .buffer = renderableDataBuffer,
         .stage = RG_STAGE_COMPUTE_SHADER
     };
-    incrementIndirectPass.pWriteBuffers[0] = {
+    cullAndScatterPass.pWriteBuffers[0] = {
         .buffer = indirectDataBuffer,
         .stage = RG_STAGE_COMPUTE_SHADER
     };
-    incrementIndirectPass.pWriteBuffers[1] = {
-        .buffer = renderableDataBuffer,
-        .stage = RG_STAGE_COMPUTE_SHADER
-    };
-    incrementIndirectPass.numReadBuffers = 3;
-    incrementIndirectPass.numWriteBuffers = 2;
-    incrementIndirectPass.numDependencies = 1;
-    incrementIndirectPass.pDependencies[0] = clearPassID;
-    incrementIndirectPass.function = GfxRenderPassIncrementIndirect;
-    RGRenderPassID incrementIndirectID = RGAddRenderPass(renderGraph, incrementIndirectPass);
-
-    // ------------ Mesh Offsets (Sets the Offset of each mesh in the indirect data) -------------
-    RGRenderPass meshOffsetsPass = {};
-    meshOffsetsPass.name = "Mesh Offsets Pass";
-    meshOffsetsPass.pReadBuffers[0] = {
-        .buffer = indirectDataBuffer,
-        .stage = RG_STAGE_COMPUTE_SHADER
-    };
-    meshOffsetsPass.pWriteBuffers[0] = {
-        .buffer = indirectDataBuffer,
-        .stage = RG_STAGE_COMPUTE_SHADER
-    };
-    meshOffsetsPass.numReadBuffers = 1;
-    meshOffsetsPass.numWriteBuffers = 1;
-    meshOffsetsPass.numDependencies = 1;
-    meshOffsetsPass.pDependencies[0] = incrementIndirectID;
-    meshOffsetsPass.function = GfxRenderPassMeshOffsets;
-    RGRenderPassID meshOffsetsID = RGAddRenderPass(renderGraph, meshOffsetsPass);
-
-    // ------------ Renderable Indices (Sets the indirect indices for each renderable) -----------
-    RGRenderPass renderableIndicesPass = {};
-    renderableIndicesPass.name = "Renderable Indices Pass";
-    renderableIndicesPass.pReadBuffers[0] = {
-        .buffer = indirectDataBuffer,
-        .stage = RG_STAGE_COMPUTE_SHADER
-    };
-    renderableIndicesPass.pReadBuffers[1] = {
-        .buffer = renderableDataBuffer,
-        .stage = RG_STAGE_COMPUTE_SHADER
-    };
-    renderableIndicesPass.pWriteBuffers[0] = {
-        .buffer = indirectDataBuffer,
-        .stage = RG_STAGE_COMPUTE_SHADER
-    };
-    renderableIndicesPass.pWriteBuffers[1] = {
+    cullAndScatterPass.pWriteBuffers[1] = {
         .buffer = renderableIndexBuffer,
         .stage = RG_STAGE_COMPUTE_SHADER
     };
-    renderableIndicesPass.numReadBuffers = 2;
-    renderableIndicesPass.numWriteBuffers = 2;
-    renderableIndicesPass.numDependencies = 1;
-    renderableIndicesPass.pDependencies[0] = meshOffsetsID;
-    renderableIndicesPass.function = GfxRenderPassRenderableIndices;
-    RGRenderPassID renderableIndicesID = RGAddRenderPass(renderGraph, renderableIndicesPass);
+    cullAndScatterPass.numReadBuffers = 3;
+    cullAndScatterPass.numWriteBuffers = 2;
+    cullAndScatterPass.numDependencies = 1;
+    cullAndScatterPass.pDependencies[0] = clearPassID;
+    cullAndScatterPass.function = GfxRenderPassCullAndScatter;
+    RGRenderPassID cullAndScatterID = RGAddRenderPass(renderGraph, cullAndScatterPass);
 
     // ------------ Render G-Buffer ----------------------------------------------------------------
     RGRenderPass gBufferPass = {};
@@ -527,7 +447,7 @@ void GfxCreateIndirectRenderGraph()
     gBufferPass.numColorAttachments = 3;
     gBufferPass.function = GfxRenderPassRenderScene;
     gBufferPass.numDependencies = 1;
-    gBufferPass.pDependencies[0] = renderableIndicesID;
+    gBufferPass.pDependencies[0] = cullAndScatterID;
     RGRenderPassID gBufferPassID = RGAddRenderPass(renderGraph, gBufferPass);
 
     // ----------- G-Buffer Lighting --------------------------------------------------------------
@@ -588,27 +508,15 @@ void GfxCreateComputePipelines()
         .descSetLayouts = nullptr,
         .numLayouts = 0,
         .flags = PIPELINE_FLAG_COMPUTE,
-        .pushConstantSize = sizeof(VkDeviceAddress)
+        .pushConstantSize = sizeof(ClearIndirectPushConstants)
     };
     pipelineClearIndirectCS = LoadPipeline(&pipelineInfo);
 
-    pipelineInfo.shaderFile = "shaders/incrementIndirectCS.spv";
+    pipelineInfo.shaderFile = "shaders/cullAndScatterCS.spv";
     pipelineInfo.descSetLayouts = nullptr;
     pipelineInfo.numLayouts = 0;
-    pipelineInfo.pushConstantSize = sizeof(IncrementIndirectPushConstants);
-    pipelineIncrementIndirectCS = LoadPipeline(&pipelineInfo);
-
-    pipelineInfo.shaderFile = "shaders/meshOffsetsIndirectCS.spv";
-    pipelineInfo.descSetLayouts = nullptr;
-    pipelineInfo.numLayouts = 0;
-    pipelineInfo.pushConstantSize = sizeof(MeshOffsetsPushConstants);
-    pipelineMeshOffsetsIndirectCS = LoadPipeline(&pipelineInfo);
-
-    pipelineInfo.shaderFile = "shaders/calculateIndicesIndirectCS.spv";
-    pipelineInfo.descSetLayouts = nullptr;
-    pipelineInfo.numLayouts = 0;
-    pipelineInfo.pushConstantSize = sizeof(CalculateIndicesPushConstants);
-    pipelineIndicesIndirectCS = LoadPipeline(&pipelineInfo);
+    pipelineInfo.pushConstantSize = sizeof(CullAndScatterPushConstants);
+    pipelineCullAndScatterCS = LoadPipeline(&pipelineInfo);
     spdlog::log(spdlog::level::info, "Created Compute Pipelines");
 }
 
@@ -706,9 +614,10 @@ static void DemoIndirect_CreateBuffers()
     };
     renderableDataBuffer = CreateBuffer(&renderableBufferInfo);
 
+    static const uint32_t MAX_RENDERABLE_INDICES = MAX_RENDERABLES * 5;
     BufferCreateInfo indexBufferInfo = {
         .debugName = "Renderable Index Buffer",
-        .size = sizeof(uint32_t) * MAX_RENDERABLES,
+        .size = sizeof(uint32_t) * MAX_RENDERABLE_INDICES,
         .flags = BUFFER_FLAG_PER_FRAME
     };
     renderableIndexBuffer = CreateBuffer(&indexBufferInfo);
@@ -854,10 +763,44 @@ static void DemoIndirect_SceneAddRenderable(Scene &scene, RenderableCreateInfo *
 
 static void DemoIndirect_SetRenderableData(Scene *pScene)
 {
+    uint32_t numMeshes = (uint32_t)GetNumMeshes();
+    const Mesh *registry = GetMeshRegistry();
+
+    // Reserve worst-case instance slices per mesh (including any LOD meshes a renderable can switch to)
+    uint32_t *maxCounts = (uint32_t *)calloc(numMeshes, sizeof(uint32_t));
+    for (uint32_t i = 0; i < pScene->numRenderables; ++i)
+    {
+        uint16_t baseMesh = pScene->pRenderableData[i].mesh;
+        maxCounts[baseMesh]++;
+        for (uint16_t l = 0; l < registry[baseMesh].numLods; ++l)
+        {
+            maxCounts[registry[baseMesh].lodMeshes[l]]++;
+        }
+    }
+
+    Mesh *indirectMeshes = (Mesh *)malloc(sizeof(Mesh) * numMeshes);
+    memcpy(indirectMeshes, registry, sizeof(Mesh) * numMeshes);
+
+    uint32_t runningOffset = 0;
+    for (uint32_t m = 0; m < numMeshes; ++m)
+    {
+        indirectMeshes[m].firstInstance = runningOffset;
+        indirectMeshes[m].instanceCount = 0;
+        runningOffset += maxCounts[m];
+    }
+    if (runningOffset > MAX_RENDERABLES * 5)
+    {
+        spdlog::error("DemoIndirect: Reserved renderable indices ({}) exceed buffer capacity ({})", runningOffset, MAX_RENDERABLES * 5);
+    }
+
     for (uint32_t i = 0; i < FRAMES_IN_FLIGHT; ++i)
     {
         memcpy(GetBufferMappedAddress(renderableDataBuffer, i), pScene->pRenderableData, sizeof(RenderableData) * pScene->numRenderables);
+        memcpy(GetBufferMappedAddress(indirectDataBuffer, i), indirectMeshes, sizeof(Mesh) * numMeshes);
     }
+
+    free(indirectMeshes);
+    free(maxCounts);
 }
 
 void DemoIndirect_GenerateCubemaps()
@@ -1045,6 +988,11 @@ void DemoIndirect_MonkeyCubeScene()
                     {
                         .textureIDs = {
                             texture,
+                            INVALID_TEXTURE,
+                            INVALID_TEXTURE,
+                            INVALID_TEXTURE,
+                            INVALID_TEXTURE,
+                            INVALID_TEXTURE
                         },
                         .transform = GfxGenerateModelMatrix(glm::vec3(-2.0f + ((float)i / divisor), -2.0f + ((float)j / divisor), -2.0f + ((float)k / divisor)), glm::vec3(size, size, size), glm::vec3(0.0f, 0.0f, 0.0f)),
                         .tint = glm::vec4(1.0f, 1.0f, 1.0f, 1.0f),
@@ -1056,6 +1004,8 @@ void DemoIndirect_MonkeyCubeScene()
     }
 
     DemoIndirect_SetRenderableData(&currentScene);
+    DemoIndirect_GenerateCubemaps();
+
 }
 
 static void DemoIndirect_CreateDefaultPipeline()
@@ -1152,8 +1102,8 @@ void DemoIndirect_Init()
     GfxCreateIndirectRenderGraph();
     // DemoIndirect_MonkeyCubeScene();
     // DemoIndirect_SponzaScene();
-    DemoIndirect_NewSponzaScene();
-    // DemoIndirect_PBRHelmet();
+    // DemoIndirect_NewSponzaScene();
+    DemoIndirect_PBRHelmet();
 }
 void DemoIndirect_ImGui()
 {
@@ -1167,13 +1117,8 @@ void DemoIndirect_Render(VkCommandBuffer cmd)
 {
     uint32_t frameIndex = GfxGetFrameIndex();
 #ifdef USE_OPENXR
-    if (GfxGetXRViewID() == 0)
-    {
-        memcpy(GetBufferMappedAddress(indirectDataBuffer, frameIndex), GetMeshRegistry(), GetNumMeshes() * sizeof(Mesh));
-    }
     GfxExecuteRenderGraph(cmd, frameIndex);
 #else
-    memcpy(GetBufferMappedAddress(indirectDataBuffer, frameIndex), GetMeshRegistry(), GetNumMeshes() * sizeof(Mesh));
     RGTextureOverride swapchainOverride = {GfxGetSwapchainTexture(0), GfxGetCurrentSwapchainTexture()};
     GfxExecuteRenderGraph(cmd, frameIndex, &swapchainOverride, 1);
 #endif

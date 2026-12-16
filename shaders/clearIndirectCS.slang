@@ -1,10 +1,17 @@
 import Common;
 
-[shader("compute")]
-[numthreads(1, 1, 1)]
-void main(Mesh * g_indirectData, uint3 threadId: SV_DispatchThreadID)
+struct ClearIndirectPushConstants
 {
-    g_indirectData[threadId.x].firstInstance = 0;
-    g_indirectData[threadId.x].instanceCount.store(0);
-    g_indirectData[threadId.x].meshOffset.store(0); 
+    Mesh *g_indirectData;
+    uint32_t numMeshes;
+};
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void main(uniform ClearIndirectPushConstants pushConstants, uint3 threadId: SV_DispatchThreadID)
+{
+    if (threadId.x >= pushConstants.numMeshes)
+        return;
+
+    pushConstants.g_indirectData[threadId.x].instanceCount.store(0);
 }
