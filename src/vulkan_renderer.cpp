@@ -1076,6 +1076,7 @@ void GfxCreateDevice()
         {
             .multiDrawIndirect = true,
             .samplerAnisotropy = true,
+            .textureCompressionBC = true,
             .shaderInt16 = true,
 
     };

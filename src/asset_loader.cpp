@@ -488,6 +488,21 @@ TextureID LoadTexture(TextureLoadInfo *loadInfo)
         return INVALID_TEXTURE;
     }
 
+    if (ktxTexture->classId == ktxTexture2_c)
+    {
+        ktxTexture2 *ktxTex2 = (ktxTexture2 *)ktxTexture;
+        if (ktxTexture2_NeedsTranscoding(ktxTex2))
+        {
+            KTX_error_code transcodeRes = ktxTexture2_TranscodeBasis(ktxTex2, KTX_TTF_BC7_RGBA, 0);
+            if (transcodeRes != KTX_SUCCESS)
+            {
+                spdlog::error("AssetLoader: Failed to transcode {} to BC7 ({})", loadInfo->filename, (int)transcodeRes);
+                ktxTexture_Destroy(ktxTexture);
+                return INVALID_TEXTURE;
+            }
+        }
+    }
+
     if (ktxTexture->dataSize > SCRATCH_BUFFER_SIZE)
     {
         spdlog::error("AssetLoader: Texture {} exceeds SCRATCH_BUFFER_SIZE ({} > {})", loadInfo->filename, ktxTexture->dataSize, SCRATCH_BUFFER_SIZE);
@@ -504,6 +519,13 @@ TextureID LoadTexture(TextureLoadInfo *loadInfo)
             texFormat = VK_FORMAT_R8G8B8A8_UNORM;
         else if (loadInfo->flags & TEXTURE_LOAD_FLAG_SRGB)
             texFormat = VK_FORMAT_R8G8B8A8_SRGB;
+    }
+    else if (texFormat == VK_FORMAT_BC7_SRGB_BLOCK || texFormat == VK_FORMAT_BC7_UNORM_BLOCK)
+    {
+        if (loadInfo->flags & TEXTURE_LOAD_FLAG_LINEAR)
+            texFormat = VK_FORMAT_BC7_UNORM_BLOCK;
+        else if (loadInfo->flags & TEXTURE_LOAD_FLAG_SRGB)
+            texFormat = VK_FORMAT_BC7_SRGB_BLOCK;
     }
 
     // Create Image

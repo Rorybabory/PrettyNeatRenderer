@@ -236,9 +236,9 @@ foreach(IMG IN LISTS TEXTURES)
 
     add_custom_command(
         OUTPUT ${OUT} 
-        COMMAND ${KTX_CLI} create ${KTX_FORMAT_ARGS} --generate-mipmap "${IMG}" "${OUT}"
+        COMMAND ${KTX_CLI} create ${KTX_FORMAT_ARGS} --encode uastc --zstd 3 --generate-mipmap "${IMG}" "${OUT}"
         DEPENDS ${IMG}
-        COMMENT "Converting ${REL_PATH} to KTX2..."
+        COMMENT "Converting ${REL_PATH} to KTX2 (UASTC)..."
     )
     list(APPEND KTX_OUT ${OUT})
 endforeach()
