@@ -82,12 +82,15 @@ GBufferLightingPushConstants pushConstants;
 [shader("fragment")]
 float4 main(VSOutput input)
 {
-    float depth = g_textures[pushConstants.gBufferDepth].Sample(input.Uv).x;
+    int3 pixelCoord = int3(int2(input.Pos.xy), 0);
+    float depth = g_textures[pushConstants.gBufferDepth].Load(pixelCoord).x;
+    float4 albedo = g_textures[pushConstants.gBufferAlbedo].Load(pixelCoord);
+    float2 encodedNormal = g_textures[pushConstants.gBufferNormal].Load(pixelCoord).xy;
+    float4 material = g_textures[pushConstants.gBufferMaterial].Load(pixelCoord);
+
     float3 viewPos = ReconstructViewPosition(input.Uv, depth, pushConstants.pGlobalData->invProj);
     float4 lightViewPos = mul(pushConstants.pGlobalData->view, float4(pushConstants.pGlobalData->lightPos.xyz, 1.0f));
     float3 LightVec = lightViewPos.xyz - viewPos.xyz;
-    float4 albedo = g_textures[pushConstants.gBufferAlbedo].Sample(input.Uv);
-    float4 material = g_textures[pushConstants.gBufferMaterial].Sample(input.Uv);
     material.b = pow(material.b, 4.0f);
 
     if (albedo.w < 0.5f)
@@ -99,7 +102,7 @@ float4 main(VSOutput input)
     }
 
 
-    float3 N = OctahedralDecode(g_textures[pushConstants.gBufferNormal].Sample(input.Uv).xy);
+    float3 N = OctahedralDecode(encodedNormal);
     float3 L = normalize(LightVec);
     float3 V = normalize(-viewPos.xyz);
 
@@ -124,7 +127,9 @@ float4 main(VSOutput input)
     float3 specular = D_GGX(NdotH, a) * V_SmithGGXCorrelated(NdotV, NdotL, a) * F;
     float3 kD = (1.0f - F) * (1.0f - metallic);
 
-    float3 Lo = (kD * albedo.rgb / PI + specular) * NdotL;
+    static const float3 SUN_RADIANCE = float3(1.0f, 0.92f, 0.80f) * 10.0f;
+    static const float AMBIENT_RADIANCE = 0.75f;
+    float3 Lo = (kD * albedo.rgb / PI + specular) * SUN_RADIANCE * NdotL;
 
     float3 a_F = F_SchlickRoughness(F0, max(dot(N, V), 0.0f), perceptualRoughness);
     float3 a_kD = (1.0f - a_F) * (1.0f - metallic);
@@ -138,9 +143,37 @@ float4 main(VSOutput input)
     float2 lutUv = clamp(float2(max(dot(N, V), 0.0f), perceptualRoughness), 0.01f, 0.99f);
     float2 brdf = g_textures[pushConstants.pGlobalData->brdfLut].Sample(lutUv).rg;
     float3 a_specular = a_prefilteredColor * (F0 * brdf.x + brdf.y);
-    float3 ambient = (a_kD * a_diffuse + a_specular) * material.b;
+    float3 ambient = (a_kD * a_diffuse + a_specular) * material.b * AMBIENT_RADIANCE;
 
-    return float4(PBRNeutralToneMapping(ambient + Lo), 1.0f);
+    float4 shadowClip = mul(pushConstants.pGlobalData->viewToShadow, float4(viewPos + N * 0.03f, 1.0f));
+    float3 shadowNDC = shadowClip.xyz / shadowClip.w;
+    float2 shadowUV = shadowNDC.xy * 0.5f + 0.5f;
+    float curDepth = shadowNDC.z;
+
+    float shadow = 1.0f;
+    if (shadowUV.x >= 0.0f && shadowUV.x <= 1.0f &&
+        shadowUV.y >= 0.0f && shadowUV.y <= 1.0f &&
+        curDepth >= 0.0f && curDepth <= 1.0f)
+    {
+        uint shadowW, shadowH;
+        g_textures[pushConstants.pGlobalData->shadowMap].GetDimensions(shadowW, shadowH);
+        float2 texelSize = 1.0f / float2(shadowW, shadowH);
+
+        float lit = 0.0f;
+        [unroll]
+        for (int x = -1; x <= 1; ++x)
+        {
+            [unroll]
+            for (int y = -1; y <= 1; ++y)
+            {
+                float mapDepth = g_textures[pushConstants.pGlobalData->shadowMap].Sample(shadowUV + float2(x, y) * texelSize).x;
+                lit += (curDepth <= mapDepth) ? 1.0f : 0.0f;
+            }
+        }
+        shadow = lit / 9.0f;
+    }
+
+    return float4(PBRNeutralToneMapping(ambient + Lo * shadow), 1.0f);
     // float3 R = reflect(-L, N);
     // float3 diffuse = max(dot(N, L), 0.0025);
     // float3 specular = pow(max(dot(R, V), 0.0), 16.0) * 0.75;

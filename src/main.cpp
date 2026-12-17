@@ -130,7 +130,7 @@ int main()
         
         #endif
         GfxWaitForFrame();
-        DemoIndirect_SetCameraData(cameraView, mCamera.pos, 80.0f, 0.002f, 64.0f, updateFrustum);
+        DemoIndirect_SetCameraData(cameraView, mCamera.pos, 80.0f, 0.05f, 64.0f, updateFrustum);
 
         GfxRender();
     }

@@ -37,11 +37,14 @@ public struct GlobalData
     public float4x4 projection;
     public float4x4 view;
     public float4x4 invProj;
+    public float4x4 shadowViewProj;
+    public float4x4 viewToShadow;
     public float4 lightPos;
     public uint16_t skybox;
     public uint16_t specular;
     public uint16_t irradiance;
     public uint16_t brdfLut;
+    public uint16_t shadowMap;
 };
 
 public struct CullView

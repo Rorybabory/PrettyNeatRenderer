@@ -5,7 +5,7 @@
 #include <vk_mem_alloc.h>
 #include <vulkan/vulkan_core.h>
 
-#define MAX_RENDERABLES 1048576
+#define MAX_RENDERABLES 2097152
 #define MAX_PIPELINES 65535
 #define MAX_MESHES 65535
 #define MAX_TEXTURES 8192

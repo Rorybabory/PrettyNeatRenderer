@@ -56,6 +56,7 @@ struct BufferCreateInfo
     uint64_t flags;
 };
 BufferID CreateBuffer(BufferCreateInfo * pCreateInfo);
+void UploadBufferData(BufferID dstBuffer, uint32_t frameIndex, const void *data, uint64_t size, uint64_t dstOffset = 0);
 VkDeviceAddress GetBufferDeviceAddress(BufferID bufferID, uint32_t frameIndex = 0);
 void * GetBufferMappedAddress(BufferID bufferID, uint32_t frameIndex = 0);
 VkBuffer GetBufferVK(BufferID bufferID, uint32_t frameIndex = 0);
@@ -66,6 +67,7 @@ enum PipelineFlags
     PIPELINE_FLAG_NONE = 0,
     PIPELINE_FLAG_GRAPHICS = 1,
     PIPELINE_FLAG_COMPUTE = 2,
+    PIPELINE_FLAG_DEPTH_ONLY = 4,
 };
 
 struct PipelineLoadInfo

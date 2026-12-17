@@ -175,15 +175,16 @@ file(GLOB SHADER_SOURCES CONFIGURE_DEPENDS "shaders/*.vert" "shaders/*.frag" "sh
 file(GLOB SHADER_MODULES CONFIGURE_DEPENDS "shaders/modules/*.slang")
 
 set(SHADER_PRODUCTS "")
-file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/shaders")
+set(SHADER_OUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/shaders/$<CONFIG>")
 
 foreach(SHADER IN LISTS SHADER_SOURCES)
     get_filename_component(SHADER_NAME ${SHADER} NAME_WE) 
     
-    set(SPV_OUT "${CMAKE_CURRENT_BINARY_DIR}/shaders/${SHADER_NAME}.spv")
+    set(SPV_OUT "${SHADER_OUT_DIR}/${SHADER_NAME}.spv")
     
     add_custom_command(
         OUTPUT ${SPV_OUT}
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${SHADER_OUT_DIR}"
         COMMAND ${SLANGC_EXECUTABLE} ${SHADER} 
             -I "${CMAKE_CURRENT_SOURCE_DIR}/shaders/modules"
             -target spirv 
@@ -191,8 +192,10 @@ foreach(SHADER IN LISTS SHADER_SOURCES)
             -emit-spirv-directly 
             -fvk-use-entrypoint-name 
             -fvk-use-scalar-layout
+            $<$<CONFIG:Debug>:-g2>
             -o ${SPV_OUT}
         DEPENDS ${SHADER} ${SHADER_MODULES}
+        COMMAND_EXPAND_LISTS
         COMMENT "Compiling ${SHADER_NAME} to SPIR-V with Slang..."
     )
     list(APPEND SHADER_PRODUCTS ${SPV_OUT})
@@ -201,7 +204,7 @@ endforeach()
 add_custom_target(Shaders ALL
     DEPENDS ${SHADER_PRODUCTS}
     COMMAND ${CMAKE_COMMAND} -E copy_directory
-        "${CMAKE_CURRENT_BINARY_DIR}/shaders"
+        "${SHADER_OUT_DIR}"
         "$<TARGET_FILE_DIR:Renderer>/shaders"
 )
 add_dependencies(Renderer Shaders)
@@ -312,7 +315,7 @@ add_custom_command(TARGET Renderer POST_BUILD
         "${CMAKE_CURRENT_SOURCE_DIR}/meshes"
         "$<TARGET_FILE_DIR:Renderer>/meshes"
     COMMAND ${CMAKE_COMMAND} -E copy_directory
-        "${CMAKE_CURRENT_BINARY_DIR}/shaders"
+        "${SHADER_OUT_DIR}"
         "$<TARGET_FILE_DIR:Renderer>/shaders"
     COMMAND ${CMAKE_COMMAND} -E copy_directory
         "${CMAKE_CURRENT_BINARY_DIR}/textures"

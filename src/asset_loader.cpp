@@ -23,7 +23,7 @@
 
 #include "vulkan_renderer.h"
 
-const uint32_t SCRATCH_BUFFER_SIZE = 1 << 26;
+const uint32_t SCRATCH_BUFFER_SIZE = 1 << 28;
 const uint32_t MESH_BUFFER_SIZE = 1 << 26;
 
 extern VmaAllocator allocator;
@@ -409,11 +409,14 @@ Texture CreateRenderTargetHelper(RenderTargetCreateInfo *createInfo)
     VkSamplerCreateInfo samplerCreateInfo =
     {
         .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
-        .magFilter = VK_FILTER_LINEAR,
-        .minFilter = VK_FILTER_LINEAR,
-        .mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR,
-        .anisotropyEnable = VK_TRUE,
-        .maxAnisotropy = 8.0f,
+        .magFilter = VK_FILTER_NEAREST,
+        .minFilter = VK_FILTER_NEAREST,
+        .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+        .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .anisotropyEnable = VK_FALSE,
+        .maxAnisotropy = 1.0f,
         .maxLod = 1.0f
     };
     VK_CHECK(vkCreateSampler(device, &samplerCreateInfo, nullptr, &texture.sampler));
@@ -433,7 +436,7 @@ Texture CreateRenderTargetHelper(RenderTargetCreateInfo *createInfo)
     };
     VK_CHECK(vkCreateImageView(device, &viewInfo, nullptr, &texture.imageView));
 
-    texture.imageLayout = VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL;
+    texture.imageLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     texture.format = texImgInfo.format;
     texture.layerCount = 1;
     texture.flags = createInfo->isDepth ? TEXTURE_FLAG_DEPTH_STENCIL_ATTACHMENT : TEXTURE_FLAG_COLOR_ATTACHMENT;
@@ -664,7 +667,7 @@ TextureID LoadTexture(TextureLoadInfo *loadInfo)
         .addressModeV = addressMode,
         .addressModeW = addressMode,
         .anisotropyEnable = VK_TRUE,
-        .maxAnisotropy = 8.0f,
+        .maxAnisotropy = 1.0f,
         .maxLod = (float)ktxTexture->numLevels
     };
     VK_CHECK(vkCreateSampler(device, &samplerCreateInfo, nullptr, &texture.sampler));
@@ -687,7 +690,7 @@ TextureID LoadTexture(TextureLoadInfo *loadInfo)
     };
     VK_CHECK(vkCreateImageView(device, &viewInfo, nullptr, &texture.imageView));
     
-    texture.imageLayout = VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL;
+    texture.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     texture.format = texImgInfo.format;
     texture.layerCount = totalLayers;
     texture.flags = TEXTURE_FLAG_NONE;
@@ -866,7 +869,12 @@ Pipeline LoadGraphicsPipeline(PipelineLoadInfo *pipelineInfo, VkShaderModule sha
     VkFormat defaultColorFormat = VK_FORMAT_B8G8R8A8_SRGB;
     const VkFormat *colorFormats = &defaultColorFormat;
     uint32_t numColorAttachments = 1;
-    if (pipelineInfo->numColorAttachments > 0)
+    if (pipelineInfo->flags & PIPELINE_FLAG_DEPTH_ONLY)
+    {
+        colorFormats = nullptr;
+        numColorAttachments = 0;
+    }
+    else if (pipelineInfo->numColorAttachments > 0)
     {
         colorFormats = pipelineInfo->colorAttachmentFormats;
         numColorAttachments = pipelineInfo->numColorAttachments;
@@ -886,10 +894,13 @@ Pipeline LoadGraphicsPipeline(PipelineLoadInfo *pipelineInfo, VkShaderModule sha
     VkPipelineColorBlendStateCreateInfo colorBlendState{
         .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
         .attachmentCount = numColorAttachments,
-        .pAttachments = blendAttachments};
+        .pAttachments = numColorAttachments > 0 ? blendAttachments : nullptr};
     VkPipelineRasterizationStateCreateInfo rasterizationState{
         .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
         .cullMode = VK_CULL_MODE_BACK_BIT,
+        .depthBiasEnable = (pipelineInfo->flags & PIPELINE_FLAG_DEPTH_ONLY) ? VK_TRUE : VK_FALSE,
+        .depthBiasConstantFactor = 1.25f,
+        .depthBiasSlopeFactor = 1.75f,
         .lineWidth = 1.0f,
     };
     VkPipelineMultisampleStateCreateInfo multisampleState{
@@ -1014,7 +1025,11 @@ BufferID CreateBuffer(BufferCreateInfo * pCreateInfo)
     {
         allocCreateInfo.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT |
                                 VMA_ALLOCATION_CREATE_MAPPED_BIT;
-        allocCreateInfo.usage = VMA_MEMORY_USAGE_AUTO;
+        // Prefer DEVICE_LOCAL | HOST_VISIBLE (ReBAR VRAM) for GPU-read mapped buffers;
+        // keep staging/transfer-source buffers (like scratchBuffer) in system RAM.
+        allocCreateInfo.usage = (pCreateInfo->flags & BUFFER_FLAG_TRANSFER_SRC)
+            ? VMA_MEMORY_USAGE_AUTO_PREFER_HOST
+            : VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
     }    
     
     uint32_t numBuffers = pCreateInfo->flags & BUFFER_FLAG_PER_FRAME ? FRAMES_IN_FLIGHT : 1;
@@ -1050,6 +1065,55 @@ BufferID CreateBuffer(BufferCreateInfo * pCreateInfo)
     buffer.flags = pCreateInfo->flags;
     bufferRegistry[bufferRegistryCount] = buffer;
     return (BufferID) bufferRegistryCount++;
+}
+
+void UploadBufferData(BufferID dstBuffer, uint32_t frameIndex, const void *data, uint64_t size, uint64_t dstOffset)
+{
+    if (!data || size == 0)
+        return;
+
+    if (size > SCRATCH_BUFFER_SIZE)
+    {
+        spdlog::error("AssetLoader: UploadBufferData exceeds SCRATCH_BUFFER_SIZE ({} > {})", size, SCRATCH_BUFFER_SIZE);
+        return;
+    }
+
+    memcpy(GetBufferMappedAddress(scratchBuffer), data, size);
+
+    VkFenceCreateInfo fenceInfo = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VkFence fence = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateFence(device, &fenceInfo, nullptr, &fence));
+
+    VkCommandBufferAllocateInfo allocInfo = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = commandPool,
+        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        .commandBufferCount = 1};
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    VK_CHECK(vkAllocateCommandBuffers(device, &allocInfo, &cmd));
+
+    VkCommandBufferBeginInfo beginInfo = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+    VK_CHECK(vkBeginCommandBuffer(cmd, &beginInfo));
+
+    VkBufferCopy copyRegion = {
+        .srcOffset = 0,
+        .dstOffset = dstOffset,
+        .size = size};
+    vkCmdCopyBuffer(cmd, GetBufferVK(scratchBuffer), GetBufferVK(dstBuffer, frameIndex), 1, &copyRegion);
+
+    VK_CHECK(vkEndCommandBuffer(cmd));
+
+    VkSubmitInfo submitInfo = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .commandBufferCount = 1,
+        .pCommandBuffers = &cmd};
+    VK_CHECK(vkQueueSubmit(graphicsQueue, 1, &submitInfo, fence));
+    VK_CHECK(vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX));
+
+    vkFreeCommandBuffers(device, commandPool, 1, &cmd);
+    vkDestroyFence(device, fence, nullptr);
 }
 
 VkDeviceAddress GetBufferDeviceAddress(BufferID bufferID, uint32_t frameIndex)

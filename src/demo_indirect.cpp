@@ -18,11 +18,14 @@ struct GlobalData
     glm::mat4 proj;
     glm::mat4 view;
     glm::mat4 invProj;
-    glm::vec4 lightPos{0.0f, -1000.0f, 1000.0f, 1.0f};
+    glm::mat4 shadowViewProj;
+    glm::mat4 viewToShadow;
+    glm::vec4 lightPos{10.0f, 250.0f, 40.0f, 1.0f};
     TextureID skybox;
     TextureID specular;
     TextureID irradiance;
     TextureID brdfLut;
+    TextureID shadowMap;
 };
 
 static glm::vec4 frustumPlanes[6];
@@ -39,6 +42,9 @@ static BufferID globalDataBuffer;
 static BufferID renderableDataBuffer;
 static BufferID renderableIndexBuffer;
 
+static BufferID shadowRenderableIndexBuffer;
+static BufferID shadowIndirectDataBuffer;
+
 static BufferID defaultCullViewBuffer;
 static BufferID shadowCullViewBuffer;
 
@@ -47,6 +53,9 @@ static TextureID depthTargetTexture = INVALID_TEXTURE;
 static TextureID gBufferAlbedo = INVALID_TEXTURE;
 static TextureID gBufferNormal = INVALID_TEXTURE;
 static TextureID gBufferMaterial = INVALID_TEXTURE;
+
+#define SHADOW_RESOLUTION 2048
+static TextureID shadowMapTexture = INVALID_TEXTURE;
 
 static TextureID cubemapSkyboxTexture = INVALID_TEXTURE;
 static TextureID cubemapSpecularTexture = INVALID_TEXTURE;
@@ -93,15 +102,16 @@ struct GBufferLightingPushConstants
 static PipelineID pipelineClearIndirectCS;
 static PipelineID pipelineCullAndScatterCS;
 static PipelineID pipelineDefaultScene;
+static PipelineID pipelineShadowRender;
 
 static PipelineID pipelineGBufferLighting;
 
-void GfxRenderPassClearIndirect(VkCommandBuffer cmd, RGRenderPass *pRenderPass)
+static void GfxClearIndirectBuffer(VkCommandBuffer cmd, BufferID targetIndirectBuffer)
 {
     uint32_t numMeshes = (uint32_t)GetNumMeshes();
     ClearIndirectPushConstants clearPushConstants =
     {
-        .indirectAddress = GetBufferDeviceAddress(indirectDataBuffer, GfxGetFrameIndex()),
+        .indirectAddress = GetBufferDeviceAddress(targetIndirectBuffer, GfxGetFrameIndex()),
         .numMeshes = numMeshes
     };
     vkCmdPushConstants(cmd, GetPipeline(pipelineClearIndirectCS)->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ClearIndirectPushConstants), &clearPushConstants);
@@ -109,7 +119,7 @@ void GfxRenderPassClearIndirect(VkCommandBuffer cmd, RGRenderPass *pRenderPass)
     vkCmdDispatch(cmd, (numMeshes + 63) / 64, 1, 1);
 }
 
-void GfxRenderPassCullAndScatter(VkCommandBuffer cmd, RGRenderPass *pRenderPass)
+static void GfxCullAndScatterView(VkCommandBuffer cmd, BufferID targetIndirectBuffer, BufferID targetIndexBuffer, BufferID targetCullViewBuffer)
 {
     uint32_t frameIndex = GfxGetFrameIndex();
 
@@ -123,20 +133,84 @@ void GfxRenderPassCullAndScatter(VkCommandBuffer cmd, RGRenderPass *pRenderPass)
     CullAndScatterPushConstants cullPushConstants =
     {
         .globalDataAddress = globalAddress,
-        .indirectAddress = GetBufferDeviceAddress(indirectDataBuffer, frameIndex),
+        .indirectAddress = GetBufferDeviceAddress(targetIndirectBuffer, frameIndex),
         .renderableDataAddress = GetBufferDeviceAddress(renderableDataBuffer, frameIndex),
-        .renderableIndexAddress = GetBufferDeviceAddress(renderableIndexBuffer, frameIndex),
-        .cullViewAddress = GetBufferDeviceAddress(defaultCullViewBuffer, frameIndex),
+        .renderableIndexAddress = GetBufferDeviceAddress(targetIndexBuffer, frameIndex),
+        .cullViewAddress = GetBufferDeviceAddress(targetCullViewBuffer, frameIndex),
         .numRenderables = currentScene.numRenderables
     };
     vkCmdPushConstants(cmd, GetPipeline(pipelineCullAndScatterCS)->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(CullAndScatterPushConstants), &cullPushConstants);
     vkCmdDispatch(cmd, (currentScene.numRenderables + 63) / 64, 1, 1);
+}
+
+void GfxRenderPassClearIndirect(VkCommandBuffer cmd, RGRenderPass *pRenderPass)
+{
+    GfxClearIndirectBuffer(cmd, indirectDataBuffer);
+}
+
+void GfxRenderPassClearShadowIndirect(VkCommandBuffer cmd, RGRenderPass *pRenderPass)
+{
+    GfxClearIndirectBuffer(cmd, shadowIndirectDataBuffer);
+}
+
+void GfxRenderPassCullAndScatter(VkCommandBuffer cmd, RGRenderPass *pRenderPass)
+{
+    GfxCullAndScatterView(cmd, indirectDataBuffer, renderableIndexBuffer, defaultCullViewBuffer);
+}
+
+void GfxRenderPassCullAndScatterShadow(VkCommandBuffer cmd, RGRenderPass *pRenderPass)
+{
+    GfxCullAndScatterView(cmd, shadowIndirectDataBuffer, shadowRenderableIndexBuffer, shadowCullViewBuffer);
 }
 static void GfxRenderScene(VkCommandBuffer &cmd, bool useIndices
 #ifdef USE_OPENXR
     , uint32_t viewID = 0
 #endif
 );
+static void GfxRenderShadowMap(VkCommandBuffer &cmd, bool useIndices);
+
+void GfxRenderPassRenderShadows(VkCommandBuffer cmd, RGRenderPass *pRenderPass)
+{
+    #ifdef USE_OPENXR
+        uint32_t xrViewID = GfxGetXRViewID();
+        VkImageView depthView = GfxGetXRCurrentDepthImageView();
+    #else
+        VkImageView depthView = GetTextureViewVK(depthTargetTexture);
+    #endif
+    
+    VkImageView shadowView = GetTextureViewVK(shadowMapTexture);
+
+    
+    VkRenderingAttachmentInfo depthAttachmentInfo =
+    {
+        .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+        .imageView = shadowView,
+        .imageLayout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
+        .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+        .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+        .clearValue = {.depthStencil = {1.0f, 0}}
+    };
+    VkRenderingInfo renderingInfo =
+    {
+        .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+        .renderArea =
+        {
+            .extent = {
+                .width = SHADOW_RESOLUTION,
+                .height = SHADOW_RESOLUTION
+            }
+        },
+        .layerCount = 1,
+        .colorAttachmentCount = 0,
+        .pDepthAttachment = &depthAttachmentInfo
+    };
+    vkCmdBeginRendering(cmd, &renderingInfo);
+
+    GfxRenderShadowMap(cmd, useIndirectRenderGraph);
+
+    vkCmdEndRendering(cmd);
+
+}
 
 void GfxRenderPassRenderScene(VkCommandBuffer cmd, RGRenderPass *pRenderPass)
 {
@@ -186,7 +260,7 @@ void GfxRenderPassRenderScene(VkCommandBuffer cmd, RGRenderPass *pRenderPass)
             .imageView = depthView,
             .imageLayout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
             .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
-            .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+            .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
             .clearValue = {.depthStencil = {1.0f, 0}}};
 
     VkRenderingInfo renderingInfo =
@@ -238,7 +312,7 @@ void GfxRenderPassGBufferLighting(VkCommandBuffer cmd, RGRenderPass *pRenderPass
         .imageView = depthView,
         .imageLayout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
-        .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+        .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
         .clearValue = {.depthStencil = {1.0f, 0}}
     };
 
@@ -318,6 +392,24 @@ void GfxCreateRenderGraph()
     gBufferPass.numDependencies = 0;
     RGRenderPassID gBufferPassID = RGAddRenderPass(renderGraph, gBufferPass);
 
+    // ------------ Shadow Map Rendering -----------------------------------------------------------
+    RGRenderPass shadowPass = {};
+    shadowPass.name = "Shadow Map Rendering";
+    
+    shadowPass.pReadBuffers[0] = {
+        .buffer = renderableDataBuffer,
+        .stage = RG_STAGE_VERTEX_SHADER
+    };
+    shadowPass.depthStencilAttachment = {
+        .texture = shadowMapTexture,
+        .stage = RG_STAGE_DEPTH_STENCIL_ATTACHMENT
+    };
+    shadowPass.numReadBuffers = 1;
+    shadowPass.numColorAttachments = 0;
+    shadowPass.function = GfxRenderPassRenderShadows;
+    shadowPass.numDependencies = 0;
+    RGRenderPassID shadowPassID = RGAddRenderPass(renderGraph, shadowPass);
+
     // ----------- G-Buffer Lighting --------------------------------------------------------------
     RGRenderPass gBufferLightingPass = {};
     gBufferLightingPass.name = "G-Buffer Lighting";
@@ -341,14 +433,20 @@ void GfxCreateRenderGraph()
         .texture = depthTargetTexture,
         .stage = RG_STAGE_FRAGMENT_SHADER
     };
+    gBufferLightingPass.pTextureReads[4] =
+    {
+        .texture = shadowMapTexture,
+        .stage = RG_STAGE_FRAGMENT_SHADER
+    };
     gBufferLightingPass.numColorAttachments = 1;
     gBufferLightingPass.pColorAttachments[0] = {
         .texture = GfxGetSwapchainTexture(0),
         .stage = RG_STAGE_COLOR_ATTACHMENT_OUTPUT,
     };
-    gBufferLightingPass.numTextureReads = 4;
-    gBufferLightingPass.numDependencies = 1;
+    gBufferLightingPass.numTextureReads = 5;
+    gBufferLightingPass.numDependencies = 2;
     gBufferLightingPass.pDependencies[0] = gBufferPassID;
+    gBufferLightingPass.pDependencies[1] = shadowPassID;
     gBufferLightingPass.function = GfxRenderPassGBufferLighting;
     RGAddRenderPass(renderGraph, gBufferLightingPass);
 
@@ -454,6 +552,83 @@ void GfxCreateIndirectRenderGraph()
     gBufferPass.pDependencies[0] = cullAndScatterID;
     RGRenderPassID gBufferPassID = RGAddRenderPass(renderGraph, gBufferPass);
 
+    // ------------ Shadow Clear Pass --------------------------------------------------------------
+    RGRenderPass shadowClearPass = {};
+    shadowClearPass.name = "Shadow Clear Pass";
+    shadowClearPass.function = GfxRenderPassClearShadowIndirect;
+    shadowClearPass.pReadBuffers[0] = {
+        .buffer = shadowIndirectDataBuffer,
+        .stage = RG_STAGE_COMPUTE_SHADER
+    };
+    shadowClearPass.pWriteBuffers[0] = {
+        .buffer = shadowIndirectDataBuffer,
+        .stage = RG_STAGE_COMPUTE_SHADER
+    };
+    shadowClearPass.numReadBuffers = 1;
+    shadowClearPass.numWriteBuffers = 1;
+    shadowClearPass.numDependencies = 0;
+    RGRenderPassID shadowClearPassID = RGAddRenderPass(renderGraph, shadowClearPass);
+
+    // ------------ Shadow Cull & Scatter Pass -----------------------------------------------------
+    RGRenderPass shadowCullPass = {};
+    shadowCullPass.name = "Shadow Cull And Scatter Pass";
+    shadowCullPass.pReadBuffers[0] = {
+        .buffer = globalBuffer,
+        .stage = RG_STAGE_COMPUTE_SHADER
+    };
+    shadowCullPass.pReadBuffers[1] = {
+        .buffer = shadowIndirectDataBuffer,
+        .stage = RG_STAGE_COMPUTE_SHADER
+    };
+    shadowCullPass.pReadBuffers[2] = {
+        .buffer = renderableDataBuffer,
+        .stage = RG_STAGE_COMPUTE_SHADER
+    };
+    shadowCullPass.pReadBuffers[3] = {
+        .buffer = shadowCullViewBuffer,
+        .stage = RG_STAGE_COMPUTE_SHADER
+    };
+    shadowCullPass.pWriteBuffers[0] = {
+        .buffer = shadowIndirectDataBuffer,
+        .stage = RG_STAGE_COMPUTE_SHADER
+    };
+    shadowCullPass.pWriteBuffers[1] = {
+        .buffer = shadowRenderableIndexBuffer,
+        .stage = RG_STAGE_COMPUTE_SHADER
+    };
+    shadowCullPass.numReadBuffers = 4;
+    shadowCullPass.numWriteBuffers = 2;
+    shadowCullPass.numDependencies = 1;
+    shadowCullPass.pDependencies[0] = shadowClearPassID;
+    shadowCullPass.function = GfxRenderPassCullAndScatterShadow;
+    RGRenderPassID shadowCullPassID = RGAddRenderPass(renderGraph, shadowCullPass);
+
+    // ------------ Shadow Map Rendering -----------------------------------------------------------
+    RGRenderPass shadowPass = {};
+    shadowPass.name = "Shadow Map Rendering";
+    shadowPass.pReadBuffers[0] = {
+        .buffer = shadowIndirectDataBuffer,
+        .stage = RG_STAGE_DRAW_INDIRECT
+    };
+    shadowPass.pReadBuffers[1] = {
+        .buffer = renderableDataBuffer,
+        .stage = RG_STAGE_VERTEX_SHADER
+    };
+    shadowPass.pReadBuffers[2] = {
+        .buffer = shadowRenderableIndexBuffer,
+        .stage = RG_STAGE_VERTEX_SHADER
+    };
+    shadowPass.depthStencilAttachment = {
+        .texture = shadowMapTexture,
+        .stage = RG_STAGE_DEPTH_STENCIL_ATTACHMENT
+    };
+    shadowPass.numReadBuffers = 3;
+    shadowPass.numColorAttachments = 0;
+    shadowPass.function = GfxRenderPassRenderShadows;
+    shadowPass.numDependencies = 1;
+    shadowPass.pDependencies[0] = shadowCullPassID;
+    RGRenderPassID shadowPassID = RGAddRenderPass(renderGraph, shadowPass);
+
     // ----------- G-Buffer Lighting --------------------------------------------------------------
     RGRenderPass gBufferLightingPass = {};
     gBufferLightingPass.name = "G-Buffer Lighting";
@@ -477,14 +652,20 @@ void GfxCreateIndirectRenderGraph()
         .texture = depthTargetTexture,
         .stage = RG_STAGE_FRAGMENT_SHADER
     };
+    gBufferLightingPass.pTextureReads[4] =
+    {
+        .texture = shadowMapTexture,
+        .stage = RG_STAGE_FRAGMENT_SHADER
+    };
     gBufferLightingPass.numColorAttachments = 1;
     gBufferLightingPass.pColorAttachments[0] = {
         .texture = GfxGetSwapchainTexture(0),
         .stage = RG_STAGE_COLOR_ATTACHMENT_OUTPUT,
     };
-    gBufferLightingPass.numTextureReads = 4;
-    gBufferLightingPass.numDependencies = 1;
+    gBufferLightingPass.numTextureReads = 5;
+    gBufferLightingPass.numDependencies = 2;
     gBufferLightingPass.pDependencies[0] = gBufferPassID;
+    gBufferLightingPass.pDependencies[1] = shadowPassID;
     gBufferLightingPass.function = GfxRenderPassGBufferLighting;
     RGAddRenderPass(renderGraph, gBufferLightingPass);
 
@@ -541,7 +722,45 @@ static void GfxSetViewportAndScissors(VkCommandBuffer &cmd, uint32_t width, uint
     vkCmdSetViewport(cmd, 0, 1, &viewport);
     vkCmdSetScissor(cmd, 0, 1, &scissor);
 }
+static void GfxRenderShadowMap(VkCommandBuffer &cmd, bool useIndices)
+{
+    GfxSetViewportAndScissors(cmd, SHADOW_RESOLUTION, SHADOW_RESOLUTION);
+    uint32_t frameIndex = GfxGetFrameIndex();
 
+    VkDeviceAddress globalDataAddress = GetBufferDeviceAddress(globalDataBuffer, frameIndex);
+
+    #ifdef USE_OPENXR
+        globalDataAddress = GetBufferDeviceAddress(globalDataXRBuffer[viewID], frameIndex);
+    #endif
+    MatGenericPushConstants matPushConstants =
+    {
+        .globalDataAddress = globalDataAddress,
+        .renderableDataAddress = GetBufferDeviceAddress(renderableDataBuffer, frameIndex),
+        .renderableIndexAddress = GetBufferDeviceAddress(shadowRenderableIndexBuffer, frameIndex),
+        .useIndices = useIndices ? 1u : 0u
+    };
+    Pipeline *pipeline = GetPipeline(pipelineShadowRender);
+
+    vkCmdPushConstants(cmd, pipeline->layout, VK_SHADER_STAGE_ALL, 0, sizeof(MatGenericPushConstants), &matPushConstants);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline->pipeline);
+    VkDeviceSize vOffset{0};
+    VkBuffer vertBuffer = GetMeshVertexBuffer();
+    vkCmdBindVertexBuffers(cmd, 0, 1, &vertBuffer, &vOffset);
+    vkCmdBindIndexBuffer(cmd, GetMeshIndexBuffer(), 0, VK_INDEX_TYPE_UINT32);
+
+    if (useIndices)
+    {
+        vkCmdDrawIndexedIndirect(cmd, GetBufferVK(shadowIndirectDataBuffer, frameIndex), 0, (uint32_t)GetNumMeshes(), sizeof(Mesh));
+    }
+    else
+    {
+        for (uint32_t i = 0; i < currentScene.numRenderables; ++i)
+        {
+            const Mesh mesh = GetMeshRegistry()[currentScene.pRenderableData[i].mesh];
+            vkCmdDrawIndexed(cmd, mesh.indexCount, 1, mesh.firstIndex, mesh.vertexOffset, i);
+        }
+    }
+}
 static void GfxRenderScene(VkCommandBuffer &cmd, bool useIndices
 #ifdef USE_OPENXR
     , uint32_t viewID
@@ -614,7 +833,7 @@ static void DemoIndirect_CreateBuffers()
     BufferCreateInfo renderableBufferInfo = {
         .debugName = "Renderable Data Buffer",
         .size = sizeof(RenderableData) * MAX_RENDERABLES,
-        .flags = BUFFER_FLAG_PER_FRAME | BUFFER_FLAG_MAPPED
+        .flags = BUFFER_FLAG_PER_FRAME | BUFFER_FLAG_TRANSFER_DST
     };
     renderableDataBuffer = CreateBuffer(&renderableBufferInfo);
 
@@ -625,13 +844,17 @@ static void DemoIndirect_CreateBuffers()
         .flags = BUFFER_FLAG_PER_FRAME
     };
     renderableIndexBuffer = CreateBuffer(&indexBufferInfo);
+    indexBufferInfo.debugName = "Shadow Renderable Index Buffer";
+    shadowRenderableIndexBuffer = CreateBuffer(&indexBufferInfo);
 
     BufferCreateInfo indirectBufferInfo = {
         .debugName = "Indirect Buffer",
         .size = sizeof(Mesh) * MAX_MESHES,
-        .flags = BUFFER_FLAG_INDIRECT_BUFFER | BUFFER_FLAG_PER_FRAME | BUFFER_FLAG_MAPPED
+        .flags = BUFFER_FLAG_INDIRECT_BUFFER | BUFFER_FLAG_PER_FRAME | BUFFER_FLAG_TRANSFER_DST
     };
     indirectDataBuffer = CreateBuffer(&indirectBufferInfo);
+    indirectBufferInfo.debugName = "Shadow Indirect Buffer";
+    shadowIndirectDataBuffer = CreateBuffer(&indirectBufferInfo);
 
     BufferCreateInfo cullViewBufferInfo = 
     {
@@ -651,6 +874,7 @@ static void DemoIndirect_SetGlobalData(GlobalData *pGlobalData, uint32_t viewInd
     pGlobalData->specular = cubemapSpecularTexture;
     pGlobalData->irradiance = cubemapIrradianceTexture;
     pGlobalData->brdfLut = brdfLutTexture;
+    pGlobalData->shadowMap = shadowMapTexture;
 
 #ifdef USE_OPENXR
     memcpy(GetBufferMappedAddress(globalDataXRBuffer[viewIndex], frameIndex), pGlobalData, sizeof(GlobalData));
@@ -690,14 +914,32 @@ void DemoIndirect_SetCameraData(glm::mat4 &cameraView, glm::vec3 cameraPos, floa
     memcpy(defaultCullView.frustumPlanes, frustumPlanes, sizeof(glm::vec4) * 6);
 
 
-    // Calculate Shadow Matrix and Frustum
-    float near_plane = 1.0f, far_plane = 7.5f;
-    glm::mat4 shadowProjection = glm::ortho(-10.0f, 10.0f, -10.0f, 10.0f, near_plane, far_plane);  
-    glm::mat4 shadowView = glm::lookAt(glm::vec3(globalData.lightPos), 
-                                  glm::vec3( 0.0f, 0.0f,  0.0f), 
-                                  glm::vec3( 0.0f, 1.0f,  0.0f));  
+    // Calculate camera-following, texel-snapped Shadow Matrix and Frustum
+    const float orthoRadius = 32.0f;
+    const float near_plane = 0.1f, far_plane = 120.0f;
+    glm::vec3 cameraForward = -glm::vec3(cameraView[0][2], cameraView[1][2], cameraView[2][2]);
+    glm::vec3 focus = cameraPos + cameraForward * (orthoRadius * 0.5f);
+
+    glm::vec3 lightDir = glm::normalize(glm::vec3(globalData.lightPos));
+    glm::vec3 lightUp = (glm::abs(lightDir.y) > 0.99f) ? glm::vec3(0.0f, 0.0f, 1.0f) : glm::vec3(0.0f, 1.0f, 0.0f);
+    glm::mat4 shadowView = glm::lookAt(lightDir * 50.0f, glm::vec3(0.0f, 0.0f, 0.0f), lightUp);
+
+    float texelSize = (2.0f * orthoRadius) / (float)SHADOW_RESOLUTION;
+    glm::vec3 focusLS = glm::vec3(shadowView * glm::vec4(focus, 1.0f));
+    focusLS.x = glm::floor(focusLS.x / texelSize) * texelSize;
+    focusLS.y = glm::floor(focusLS.y / texelSize) * texelSize;
+
+    glm::mat4 shadowProjection = glm::orthoRH_ZO(
+        focusLS.x - orthoRadius, focusLS.x + orthoRadius,
+        focusLS.y - orthoRadius, focusLS.y + orthoRadius,
+        near_plane, far_plane);
+    shadowProjection[1][1] *= -1;
     
     glm::mat4 shadowSpaceMatrix = shadowProjection * shadowView;
+
+    globalData.shadowViewProj = shadowSpaceMatrix;
+    glm::mat4 invView = glm::inverse(cameraView);
+    globalData.viewToShadow = shadowSpaceMatrix * invView;
 
     CullView shadowCullView{};
     shadowCullView.cameraPos = globalData.lightPos;
@@ -835,8 +1077,9 @@ static void DemoIndirect_SetRenderableData(Scene *pScene)
 
     for (uint32_t i = 0; i < FRAMES_IN_FLIGHT; ++i)
     {
-        memcpy(GetBufferMappedAddress(renderableDataBuffer, i), pScene->pRenderableData, sizeof(RenderableData) * pScene->numRenderables);
-        memcpy(GetBufferMappedAddress(indirectDataBuffer, i), indirectMeshes, sizeof(Mesh) * numMeshes);
+        UploadBufferData(renderableDataBuffer, i, pScene->pRenderableData, sizeof(RenderableData) * pScene->numRenderables);
+        UploadBufferData(indirectDataBuffer, i, indirectMeshes, sizeof(Mesh) * numMeshes);
+        UploadBufferData(shadowIndirectDataBuffer, i, indirectMeshes, sizeof(Mesh) * numMeshes);
     }
 
     free(indirectMeshes);
@@ -997,7 +1240,7 @@ void DemoIndirect_MonkeyCubeScene()
     MeshID sphereMesh = LoadMesh(&meshLoadInfo);
 
     const int monkeysPerAxis = 96;
-    const float size = 0.1f;
+    const float size = 0.075f;
     for (uint32_t i = 0; i < monkeysPerAxis; ++i)
     {
         for (uint32_t j = 0; j < monkeysPerAxis; ++j)
@@ -1078,6 +1321,17 @@ static void DemoIndirect_CreateDefaultPipeline()
         .pushConstantSize = sizeof(GBufferLightingPushConstants)
     };
     pipelineGBufferLighting = LoadPipeline(&pipelineInfo);
+
+    pipelineInfo =
+    {
+        .shaderFile = "shaders/shadowMapGeneration.spv",
+        .descSetLayouts = layouts,
+        .numLayouts = 1,
+        .flags = static_cast<PipelineFlags>(PIPELINE_FLAG_GRAPHICS | PIPELINE_FLAG_DEPTH_ONLY),
+        .pushConstantSize = sizeof(MatGenericPushConstants),
+        .numColorAttachments = 0
+    };
+    pipelineShadowRender = LoadPipeline(&pipelineInfo);
 }
 
 static void DemoIndirect_CreateDepthTarget(uint32_t width, uint32_t height)
@@ -1122,7 +1376,18 @@ void DemoIndirect_CreateGBuffer(uint32_t width, uint32_t height)
     if (gBufferMaterial == INVALID_TEXTURE) gBufferMaterial = CreateRenderTarget(&gBufferRenderTargetInfo);
     else RecreateRenderTarget(gBufferMaterial, &gBufferRenderTargetInfo);
 }
-
+void DemoIndirect_CreateShadowMap()
+{
+    RenderTargetCreateInfo shadowRenderTargetInfo =
+    {
+        .name = "Shadow Map",
+        .width = SHADOW_RESOLUTION,
+        .height = SHADOW_RESOLUTION,
+        .format = VK_FORMAT_D32_SFLOAT,
+        .isDepth = true
+    };
+    shadowMapTexture = CreateRenderTarget(&shadowRenderTargetInfo);
+}
 void DemoIndirect_OnResize(uint32_t width, uint32_t height)
 {
     DemoIndirect_CreateDepthTarget(width, height);
@@ -1134,16 +1399,17 @@ void DemoIndirect_Init()
     VkExtent2D extent = GfxGetWindowExtent();
     DemoIndirect_CreateGBuffer(extent.width, extent.height);
     DemoIndirect_CreateDepthTarget(extent.width, extent.height);
+    DemoIndirect_CreateShadowMap();
     DemoIndirect_CreateBuffers();
     GfxCreateComputePipelines();
     DemoIndirect_CreateDefaultPipeline();
     
     GfxCreateRenderGraph();
     GfxCreateIndirectRenderGraph();
-    // DemoIndirect_MonkeyCubeScene();
+    // DemoIndirect_MonkeyCubeScene(); 
     // DemoIndirect_SponzaScene();
-    // DemoIndirect_NewSponzaScene();
-    DemoIndirect_PBRHelmet();
+    DemoIndirect_NewSponzaScene();
+    // DemoIndirect_PBRHelmet();
 }
 void DemoIndirect_ImGui()
 {

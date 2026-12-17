@@ -1613,7 +1613,7 @@ void GfxUpdateTextures(Texture *textures, uint32_t count, uint32_t offset)
     for (uint32_t i = 0; i < count; ++i)
     {
         textureDescriptors[i].sampler = textures[i].sampler;
-        textureDescriptors[i].imageLayout = textures[i].imageLayout;
+        textureDescriptors[i].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         textureDescriptors[i].imageView = textures[i].imageView;
     }
     VkWriteDescriptorSet writeDescSet =

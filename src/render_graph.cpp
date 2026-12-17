@@ -263,9 +263,20 @@ void RGExecuteCompiledRenderGraph(RGCompiledRenderGraph *compiledRenderGraph, Vk
                     Texture *tex = GetTexture(RGResolveTexture(b.texture, overrides, numOverrides));
                     VkImageLayout oldLayout = (b.previousUsage == RG_USAGE_UNKNOWN) ? tex->imageLayout : toVkLayout(b.previousUsage);
                     VkImageLayout newLayout = toVkLayout(b.newUsage);
-                    VkImageAspectFlags aspect = (tex->flags & TEXTURE_FLAG_DEPTH_STENCIL_ATTACHMENT || b.newUsage == RG_USAGE_DEPTH_STENCIL_ATTACHMENT || b.previousUsage == RG_USAGE_DEPTH_STENCIL_ATTACHMENT)
-                                                    ? VK_IMAGE_ASPECT_DEPTH_BIT
-                                                    : VK_IMAGE_ASPECT_COLOR_BIT;
+                    bool isDepth = (tex->flags & TEXTURE_FLAG_DEPTH_STENCIL_ATTACHMENT) ||
+                                   (b.newUsage == RG_USAGE_DEPTH_STENCIL_ATTACHMENT) ||
+                                   (b.previousUsage == RG_USAGE_DEPTH_STENCIL_ATTACHMENT);
+                    VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+                    if (isDepth)
+                    {
+                        aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
+                        if (tex->format == VK_FORMAT_D32_SFLOAT_S8_UINT ||
+                            tex->format == VK_FORMAT_D24_UNORM_S8_UINT ||
+                            tex->format == VK_FORMAT_D16_UNORM_S8_UINT)
+                        {
+                            aspect |= VK_IMAGE_ASPECT_STENCIL_BIT;
+                        }
+                    }
 
                     imgBarriers[numImgBarriers++] = {
                         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
